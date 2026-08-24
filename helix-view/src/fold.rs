@@ -68,7 +68,7 @@ fn syntax_byte_range_to_region(
     let last_char = end_char_excl - 1;
 
     let start_line = text.char_to_line(start_char);
-    let mut end_line = text.char_to_line(last_char);
+    let end_line = text.char_to_line(last_char);
     // Need at least one body line below the header.
     if end_line <= start_line {
         return None;
@@ -76,31 +76,12 @@ fn syntax_byte_range_to_region(
 
     let header = ensure_grapheme_boundary_prev(text, text.line_to_char(start_line));
 
-    // Absorb a following closer-only line when it's a statement trailer
-    // (`});`, `},`, `)]`) — but NEVER a lone `}` / `]` (that's a parent).
-    let line_count = text.len_lines();
-    if end_line + 1 < line_count {
-        let next = end_line + 1;
-        let mut closers = String::new();
-        for ch in text.line(next).chars() {
-            if helix_core::chars::char_is_line_ending(ch) || ch.is_whitespace() {
-                continue;
-            }
-            if matches!(ch, ']' | '}' | ')' | '>' | ',' | ';' | '.') {
-                closers.push(ch);
-            } else {
-                closers.clear();
-                break;
-            }
-        }
-        // Lone `}` / `]` = parent container; leave it visible.
-        if closers.len() > 1 || closers.chars().any(|c| matches!(c, ')' | ',' | ';')) {
-            end_line = next;
-        }
-    }
+    // Never absorb the next line — a following `),` / `}` usually belongs to a
+    // parent (JSX under an arrow, nested object under root). Same-line trailers
+    // like `});` are already on end_line and surface via the placeholder.
 
     let target_start = ensure_grapheme_boundary_prev(text, text.line_to_char(start_line + 1));
-    // Inclusive last char of the (possibly extended) end line.
+    // Inclusive last char of the node's last line (includes closing `}` / `</>`).
     let end_line_start = text.line_to_char(end_line);
     let end_line_slice = text.line(end_line);
     let mut end_excl = end_line_start + end_line_slice.len_chars();

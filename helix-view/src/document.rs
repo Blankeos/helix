@@ -2743,29 +2743,55 @@ fn fold_placeholder(text: RopeSlice, fold: Fold<'_>) -> Cow<'static, str> {
         }
     }
 
-    let mut k = line_end;
-    while k > end_line_start {
-        let ch = text.char(k - 1);
-        if matches!(ch, ']' | '}' | ')' | '>' | ',' | ';' | '.') || ch.is_whitespace() {
-            k -= 1;
-        } else {
-            break;
-        }
-    }
-    let mut closers = String::new();
-    for idx in k..line_end {
+    // Prefer the whole trimmed end line when it's a closer / closing tag
+    // (`});`, `</>`, `</div>`, `],`). Otherwise walk back over punct closers.
+    let mut trimmed = String::new();
+    for idx in end_line_start..line_end {
         let ch = text.char(idx);
-        if !ch.is_whitespace() {
-            closers.push(ch);
+        if !ch.is_whitespace() && !char_is_line_ending(ch) {
+            trimmed.push(ch);
         }
     }
+
+    let closer_like = !trimmed.is_empty()
+        && (trimmed.starts_with("</")
+            || trimmed.starts_with(')')
+            || trimmed.starts_with(']')
+            || trimmed.starts_with('}')
+            || trimmed.starts_with('>')
+            || trimmed
+                .chars()
+                .all(|c| matches!(c, ']' | '}' | ')' | '>' | '/' | '<' | ',' | ';' | '.')));
+
+    let mut closers = if closer_like {
+        trimmed
+    } else {
+        let mut k = line_end;
+        while k > end_line_start {
+            let ch = text.char(k - 1);
+            if matches!(ch, ']' | '}' | ')' | '>' | ',' | ';' | '.') || ch.is_whitespace() {
+                k -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut s = String::new();
+        for idx in k..line_end {
+            let ch = text.char(idx);
+            if !ch.is_whitespace() {
+                s.push(ch);
+            }
+        }
+        s
+    };
 
     if closers.is_empty() {
         closers.push(match opener {
             Some('[') => ']',
             Some('{') => '}',
             Some('(') => ')',
-            Some('<') => '>',
+            // JSX/HTML openers need a tag close, not a lone `>`.
+            Some('<') => return Cow::Borrowed("…"),
             _ => return Cow::Borrowed("…"),
         });
     }
