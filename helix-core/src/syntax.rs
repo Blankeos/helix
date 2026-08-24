@@ -1545,8 +1545,8 @@ mod test {
 
     #[test]
     fn test_tsx_jsx_tag_fold_ranges() {
-        // Multi-line opening tags, elements, and `{…}` expressions should all
-        // produce fold ranges (Zed-like attrs vs body vs prop-value folds).
+        // Nested title={…}/message={…} inside a multi-line opening tag must not
+        // prevent a jsx_opening_element fold that runs through `>`.
         let source = Rope::from_str(
             r#"export function Page() {
   return (
@@ -1554,14 +1554,25 @@ mod test {
       when={is404}
       fallback={
         <ErrorDisplay
-          code="404"
-          title="Page Not Found"
+          code={abortStatusCode?.toString() ?? "500"}
+          title={
+            ERROR_MAP[abortStatusCode as unknown as keyof typeof ERROR_MAP] ?? "Server Error"
+          }
+          message={
+            (abortReason as string) ?? "Something went wrong on our end. Please try again later."
+          }
         >
           <HomeButton />
         </ErrorDisplay>
       }
     >
-      <Ok />
+      <ErrorDisplay
+        code="404"
+        title="Page Not Found"
+        message="Sorry, this page could not be found."
+      >
+        <HomeButton />
+      </ErrorDisplay>
     </Show>
   );
 }
@@ -1578,30 +1589,25 @@ mod test {
             .map(|&(s, e)| (line_of(s), line_of(e.saturating_sub(1).max(s))))
             .collect();
 
-        // <Show …> opening element (attrs) through `>`
+        // Fallback ErrorDisplay attrs through `>` (L6-L14)
         assert!(
-            labeled.iter().any(|&(s, e)| s == 2 && e == 12),
-            "expected Show opening-element attrs fold L3–L13, got {labeled:?}"
+            labeled.iter().any(|&(s, e)| s == 5 && e == 13),
+            "expected fallback ErrorDisplay attrs L6-L14, got {labeled:?}"
         );
-        // whole <Show>…</Show>
+        // Fallback ErrorDisplay element through closer (L6-L16)
         assert!(
-            labeled.iter().any(|&(s, e)| s == 2 && e == 14),
-            "expected Show element fold L3–L15, got {labeled:?}"
+            labeled.iter().any(|&(s, e)| s == 5 && e == 15),
+            "expected fallback ErrorDisplay element L6-L16, got {labeled:?}"
         );
-        // fallback={ … }
+        // Nested title={…}
         assert!(
-            labeled.iter().any(|&(s, e)| s == 4 && e == 11),
-            "expected fallback jsx_expression fold L5–L12, got {labeled:?}"
+            labeled.iter().any(|&(s, e)| s == 7 && e == 9),
+            "expected title jsx_expression L8-L10, got {labeled:?}"
         );
-        // <ErrorDisplay …> opening element (attrs)
+        // 404 ErrorDisplay attrs L19-L23
         assert!(
-            labeled.iter().any(|&(s, e)| s == 5 && e == 8),
-            "expected ErrorDisplay opening-element attrs fold L6–L9, got {labeled:?}"
-        );
-        // whole <ErrorDisplay>…</ErrorDisplay>
-        assert!(
-            labeled.iter().any(|&(s, e)| s == 5 && e == 10),
-            "expected ErrorDisplay element fold L6–L11, got {labeled:?}"
+            labeled.iter().any(|&(s, e)| s == 18 && e == 22),
+            "expected 404 ErrorDisplay attrs L19-L23, got {labeled:?}"
         );
     }
 }

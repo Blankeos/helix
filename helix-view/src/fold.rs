@@ -117,11 +117,10 @@ fn heavily_overlaps(a: &RangeInclusive<usize>, b: &RangeInclusive<usize>) -> boo
     let overlap = overlap_end - overlap_start + 1;
     let a_len = a.end().saturating_sub(*a.start()).saturating_add(1);
     let b_len = b.end().saturating_sub(*b.start()).saturating_add(1);
-    // Full containment is nesting (e.g. jsx_opening_element inside jsx_element),
-    // not a near-duplicate — keep both so za can target attrs vs body.
-    if overlap == a_len || overlap == b_len {
-        return false;
-    }
+    // Used only to drop indent ranges that collide with syntax. Containment
+    // counts as overlap so a short indent fold ending on a nested `}` cannot
+    // steal `za` from a longer jsx_opening_element attrs fold. Syntax⊂syntax
+    // nesting (attrs ⊂ element) never goes through this filter.
     let smaller = a_len.min(b_len).max(1);
     overlap.saturating_mul(10) >= smaller.saturating_mul(8)
 }
@@ -131,12 +130,12 @@ mod tests {
     use super::heavily_overlaps;
 
     #[test]
-    fn nested_jsx_attrs_not_treated_as_overlap() {
-        // opening element L3–L9 inside whole element L3–L12
-        let attrs = 2..=8;
-        let element = 2..=11;
-        assert!(!heavily_overlaps(&attrs, &element));
-        assert!(!heavily_overlaps(&element, &attrs));
+    fn indent_contained_in_syntax_counts_as_overlap() {
+        // Bad indent fold ending at nested `}` must not survive beside attrs fold.
+        let attrs = 2..=14;
+        let indent = 2..=10;
+        assert!(heavily_overlaps(&attrs, &indent));
+        assert!(heavily_overlaps(&indent, &attrs));
     }
 
     #[test]
@@ -145,5 +144,4 @@ mod tests {
         let b = 11..=21;
         assert!(heavily_overlaps(&a, &b));
     }
-
 }
