@@ -76,28 +76,26 @@ fn syntax_byte_range_to_region(
 
     let header = ensure_grapheme_boundary_prev(text, text.line_to_char(start_line));
 
-    // Absorb trailing closer-only lines (`})`, `);`, `]`) so they don't stay
-    // visible under the placeholder. Stop at blank lines or real content.
+    // Absorb a following closer-only line when it's a statement trailer
+    // (`});`, `},`, `)]`) — but NEVER a lone `}` / `]` (that's a parent).
     let line_count = text.len_lines();
-    while end_line + 1 < line_count {
+    if end_line + 1 < line_count {
         let next = end_line + 1;
-        let line = text.line(next);
-        let mut only_closers = true;
-        let mut any = false;
-        for ch in line.chars() {
+        let mut closers = String::new();
+        for ch in text.line(next).chars() {
             if helix_core::chars::char_is_line_ending(ch) || ch.is_whitespace() {
                 continue;
             }
-            any = true;
-            if !matches!(ch, ']' | '}' | ')' | '>' | ',' | ';' | '.') {
-                only_closers = false;
+            if matches!(ch, ']' | '}' | ')' | '>' | ',' | ';' | '.') {
+                closers.push(ch);
+            } else {
+                closers.clear();
                 break;
             }
         }
-        if any && only_closers {
+        // Lone `}` / `]` = parent container; leave it visible.
+        if closers.len() > 1 || closers.chars().any(|c| matches!(c, ')' | ',' | ';')) {
             end_line = next;
-        } else {
-            break;
         }
     }
 
@@ -114,7 +112,8 @@ fn syntax_byte_range_to_region(
             break;
         }
     }
-    let target_end = ensure_grapheme_boundary_prev(text, end_excl.saturating_sub(1).max(target_start));
+    let target_end =
+        ensure_grapheme_boundary_prev(text, end_excl.saturating_sub(1).max(target_start));
 
     if target_start > target_end {
         return None;
