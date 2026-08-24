@@ -117,6 +117,33 @@ fn heavily_overlaps(a: &RangeInclusive<usize>, b: &RangeInclusive<usize>) -> boo
     let overlap = overlap_end - overlap_start + 1;
     let a_len = a.end().saturating_sub(*a.start()).saturating_add(1);
     let b_len = b.end().saturating_sub(*b.start()).saturating_add(1);
+    // Full containment is nesting (e.g. jsx_opening_element inside jsx_element),
+    // not a near-duplicate — keep both so za can target attrs vs body.
+    if overlap == a_len || overlap == b_len {
+        return false;
+    }
     let smaller = a_len.min(b_len).max(1);
     overlap.saturating_mul(10) >= smaller.saturating_mul(8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::heavily_overlaps;
+
+    #[test]
+    fn nested_jsx_attrs_not_treated_as_overlap() {
+        // opening element L3–L9 inside whole element L3–L12
+        let attrs = 2..=8;
+        let element = 2..=11;
+        assert!(!heavily_overlaps(&attrs, &element));
+        assert!(!heavily_overlaps(&element, &attrs));
+    }
+
+    #[test]
+    fn near_duplicate_ranges_still_overlap() {
+        let a = 10..=20;
+        let b = 11..=21;
+        assert!(heavily_overlaps(&a, &b));
+    }
+
 }

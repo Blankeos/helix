@@ -1542,4 +1542,66 @@ mod test {
 
         assert_eq!(result, expected);
     }
+
+    #[test]
+    fn test_tsx_jsx_tag_fold_ranges() {
+        // Multi-line opening tags, elements, and `{…}` expressions should all
+        // produce fold ranges (Zed-like attrs vs body vs prop-value folds).
+        let source = Rope::from_str(
+            r#"export function Page() {
+  return (
+    <Show
+      when={is404}
+      fallback={
+        <ErrorDisplay
+          code="404"
+          title="Page Not Found"
+        >
+          <HomeButton />
+        </ErrorDisplay>
+      }
+    >
+      <Ok />
+    </Show>
+  );
+}
+"#,
+        );
+        let lang = LOADER.language_for_name("tsx").unwrap();
+        let syntax = Syntax::new(source.slice(..), lang, &LOADER).unwrap();
+        let fold_query = LOADER.fold_query(lang).expect("tsx folds query");
+        let ranges = fold_query.fold_ranges(&syntax.tree().root_node(), source.slice(..));
+
+        let line_of = |byte: usize| source.byte_to_line(byte);
+        let labeled: Vec<(usize, usize)> = ranges
+            .iter()
+            .map(|&(s, e)| (line_of(s), line_of(e.saturating_sub(1).max(s))))
+            .collect();
+
+        // <Show …> opening element (attrs) through `>`
+        assert!(
+            labeled.iter().any(|&(s, e)| s == 2 && e == 12),
+            "expected Show opening-element attrs fold L3–L13, got {labeled:?}"
+        );
+        // whole <Show>…</Show>
+        assert!(
+            labeled.iter().any(|&(s, e)| s == 2 && e == 14),
+            "expected Show element fold L3–L15, got {labeled:?}"
+        );
+        // fallback={ … }
+        assert!(
+            labeled.iter().any(|&(s, e)| s == 4 && e == 11),
+            "expected fallback jsx_expression fold L5–L12, got {labeled:?}"
+        );
+        // <ErrorDisplay …> opening element (attrs)
+        assert!(
+            labeled.iter().any(|&(s, e)| s == 5 && e == 8),
+            "expected ErrorDisplay opening-element attrs fold L6–L9, got {labeled:?}"
+        );
+        // whole <ErrorDisplay>…</ErrorDisplay>
+        assert!(
+            labeled.iter().any(|&(s, e)| s == 5 && e == 10),
+            "expected ErrorDisplay element fold L6–L11, got {labeled:?}"
+        );
+    }
 }

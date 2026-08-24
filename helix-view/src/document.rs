@@ -2573,10 +2573,16 @@ impl Document {
                 .collect();
 
             for fold in &closed_folds {
-                // Only annotate outermost closed folds so nested closed bodies stay hidden.
-                let nested_in_closed = closed_folds.iter().any(|other| {
-                    other.start.char < fold.start.char && other.end.char >= fold.end.char
-                });
+                // Only annotate outermost closed folds so nested closed bodies stay
+                // hidden. Prefer nesting links (shared-header JSX attrs ⊂ element)
+                // over start.char, which is identical for same-header folds.
+                let nested_in_closed = fold.super_fold(closed_container).is_some()
+                    || closed_folds.iter().any(|other| {
+                        other.start.header <= fold.start.header
+                            && other.end.target >= fold.end.target
+                            && (other.start.header < fold.start.header
+                                || other.end.target > fold.end.target)
+                    });
                 if nested_in_closed {
                     continue;
                 }
@@ -2713,7 +2719,8 @@ impl Document {
 
 /// Smart placeholder for a closed fold.
 /// Header already shows the opener; we append a single `…` plus trailing
-/// closers from the fold's last line (e.g. `foo({` + `…})` → `foo({…})`).
+/// closers from the fold's last line (e.g. `foo({` + `…})` → `foo({…})`,
+/// multi-line JSX attrs → `<Tag…>`, body → `<Tag…></Tag>`).
 fn fold_placeholder(text: RopeSlice, fold: Fold<'_>) -> Cow<'static, str> {
     use helix_core::chars::char_is_line_ending;
 
@@ -2722,9 +2729,11 @@ fn fold_placeholder(text: RopeSlice, fold: Fold<'_>) -> Cow<'static, str> {
     let header_end = line_end_char_index(&text, header_line);
 
     let mut opener = None;
+    let mut header_has_gt = false;
     for i in line_start..header_end {
         match text.char(i) {
             c @ ('[' | '{' | '(' | '<') => opener = Some(c),
+            '>' => header_has_gt = true,
             _ => {}
         }
     }
@@ -2744,7 +2753,7 @@ fn fold_placeholder(text: RopeSlice, fold: Fold<'_>) -> Cow<'static, str> {
     }
 
     // Prefer the whole trimmed end line when it's a closer / closing tag
-    // (`});`, `</>`, `</div>`, `],`). Otherwise walk back over punct closers.
+    // (`});`, `</>`, `</div>`, `],`, `/>`). Otherwise walk back over punct closers.
     let mut trimmed = String::new();
     for idx in end_line_start..line_end {
         let ch = text.char(idx);
@@ -2755,6 +2764,7 @@ fn fold_placeholder(text: RopeSlice, fold: Fold<'_>) -> Cow<'static, str> {
 
     let closer_like = !trimmed.is_empty()
         && (trimmed.starts_with("</")
+            || trimmed.starts_with("/>")
             || trimmed.starts_with(')')
             || trimmed.starts_with(']')
             || trimmed.starts_with('}')
@@ -2792,13 +2802,28 @@ fn fold_placeholder(text: RopeSlice, fold: Fold<'_>) -> Cow<'static, str> {
             '[' => ']',
             '{' => '}',
             '(' => ')',
-            '<' => '<', // closing tags start with '<' (`</>`, `</div>`)
+            // JSX attrs fold ends at `>` / `/>`; body fold at `</…>`.
+            '<' => {
+                if closers.starts_with("/>") || closers == ">" {
+                    // keep as-is
+                } else if let Some(pos) = closers.find("</") {
+                    closers = closers[pos..].to_string();
+                } else if let Some(pos) = closers.find('>') {
+                    closers = closers[pos..].to_string();
+                }
+                // Multi-line opening tag: header has no `>`, so synthesize it
+                // before a closing tag → `<Tag…></Tag>`.
+                if !header_has_gt && closers.starts_with("</") {
+                    closers = format!(">{closers}");
+                }
+                '\0'
+            }
             _ => '\0',
         };
         if matching != '\0' {
             if let Some(pos) = closers.find(matching) {
                 closers = closers[pos..].to_string();
-            } else if opener != '<' {
+            } else {
                 closers.clear();
                 closers.push(matching);
             }
@@ -2806,13 +2831,13 @@ fn fold_placeholder(text: RopeSlice, fold: Fold<'_>) -> Cow<'static, str> {
     }
 
     if closers.is_empty() {
-        closers.push(match opener {
-            Some('[') => ']',
-            Some('{') => '}',
-            Some('(') => ')',
-            // JSX/HTML openers need a tag close, not a lone `>`.
-            Some('<') => return Cow::Borrowed("…"),
-            _ => return Cow::Borrowed("…"),
+        return Cow::Borrowed(match opener {
+            // Attrs fold whose last line wasn't classified — still show `>`.
+            Some('<') if !header_has_gt => "…>",
+            Some('[') => "…]",
+            Some('{') => "…}",
+            Some('(') => "…)",
+            _ => "…",
         });
     }
 
