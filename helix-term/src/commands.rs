@@ -7405,7 +7405,7 @@ fn toggle_fold(cx: &mut Context) {
     let (view, doc) = current!(cx.editor);
     let text = doc.text().slice(..);
     let cursor = doc.selection(view.id).primary().cursor(text);
-    let loader = cx.editor.syn_loader.load();
+    let loader: &helix_core::syntax::Loader = &cx.editor.syn_loader.load();
 
     let Some(syntax) = doc.syntax() else {
         cx.editor

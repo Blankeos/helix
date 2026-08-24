@@ -975,6 +975,7 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
             {
                 if let Some(overlay) = EditorView::doc_rainbow_highlights(
                     doc,
+                    &TextAnnotations::default(),
                     offset.anchor,
                     area.height,
                     &cx.editor.theme,
