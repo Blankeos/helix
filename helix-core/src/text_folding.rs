@@ -641,18 +641,37 @@ impl FoldContainer {
         }
     }
 
-    /// Innermost fold whose target range contains `char_idx`.
+    /// Innermost fold whose header..=end range contains `char_idx`.
+    /// Includes the header line so `za` works when the cursor sits on
+    /// `members = [` / `fn foo() {` etc.
     pub fn innermost_containing(&self, char_idx: usize) -> Option<usize> {
-        self.fold_containing(char_idx, |fold| fold.start.target..=fold.end.target)
+        self.fold_containing(char_idx, |fold| fold.start.header..=fold.end.target)
             .map(|fold| fold.start_idx())
     }
 
-    /// Start-point indices whose header/start line equals `line`.
+    /// Start-point indices whose header line equals `line`.
     pub fn folds_starting_on_line(&self, line: usize) -> Vec<usize> {
+        // Prefer header line (Zed gutter sits on the opening line).
+        let by_header: Vec<_> = self
+            .start_points
+            .iter()
+            .enumerate()
+            .filter(|(_, sfp)| {
+                // header is a char idx — compare via stored header only when
+                // callers pass a line; see gutter which uses char_to_line(header).
+                sfp.line == line
+            })
+            .map(|(i, _)| i)
+            .collect();
+        by_header
+    }
+
+    /// Indices of folds whose header char falls on `line` of `text`.
+    pub fn folds_with_header_on_line(&self, text: RopeSlice, line: usize) -> Vec<usize> {
         self.start_points
             .iter()
             .enumerate()
-            .filter(|(_, sfp)| sfp.line == line)
+            .filter(|(_, sfp)| text.char_to_line(sfp.header) == line)
             .map(|(i, _)| i)
             .collect()
     }

@@ -1409,13 +1409,7 @@ impl Document {
         self.selections
             .insert(view_id, selection.ensure_invariants(self.text().slice(..)));
 
-        if let Some((container, selection)) = self
-            .fold_container
-            .get_mut(&view_id)
-            .zip(self.selections.get(&view_id))
-        {
-            container.remove_by_selection(self.text.slice(..), selection)
-        }
+        // Eager folds are not selection-owned — do not delete them on cursor moves.
 
         helix_event::dispatch(SelectionDidChange {
             doc: self,
@@ -1508,19 +1502,13 @@ impl Document {
             container.update_by_transaction(self.text.slice(..), old_doc.slice(..), transaction);
         }
 
-        for (id, selection) in &mut self.selections {
-            let ensured_selection = selection
+        for selection in self.selections.values_mut() {
+            *selection = selection
                 .clone()
                 // Map through changes
                 .map(transaction.changes())
                 // Ensure all selections across all views still adhere to invariants.
                 .ensure_invariants(self.text.slice(..));
-
-            if let Some(container) = self.fold_container.get_mut(id) {
-                container.remove_by_selection(self.text.slice(..), &ensured_selection);
-            }
-
-            *selection = ensured_selection;
         }
 
         let fold_view_ids: Vec<_> = self.fold_container.keys().copied().collect();
