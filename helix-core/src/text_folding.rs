@@ -677,6 +677,33 @@ impl FoldContainer {
         }
     }
 
+    /// Snapshot containing only closed folds (for motion/render).
+    /// Open eager regions must not participate in `j`/`k` or line hiding.
+    pub fn closed_only(&self) -> FoldContainer {
+        if self.start_points.iter().all(|s| s.closed) {
+            return self.clone();
+        }
+        let mut out = FoldContainer::new();
+        out.start_points.reserve(self.start_points.len());
+        out.end_points.reserve(self.end_points.len());
+        for sfp in &self.start_points {
+            if !sfp.closed {
+                continue;
+            }
+            let mut start = sfp.clone();
+            let mut end = self.end_points[sfp.link].clone();
+            let idx = out.start_points.len();
+            start.link = idx;
+            end.link = idx;
+            start.super_link = None;
+            out.start_points.push(start);
+            out.end_points.push(end);
+        }
+        // Restore nesting among closed-only set.
+        out.set_super_links();
+        out
+    }
+
     /// Innermost fold whose header..=end range contains `char_idx`.
     /// Includes the header line so `za` works when the cursor sits on
     /// `members = [` / `fn foo() {` etc.

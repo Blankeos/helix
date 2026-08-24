@@ -158,6 +158,9 @@ pub struct Document {
     /// LSP code action hints for each view.
     pub(crate) code_action_hints: HashSet<ViewId>,
     fold_container: HashMap<ViewId, FoldContainer>,
+    /// Closed-only snapshot for motion/render. Open eager folds must not
+    /// participate in `j`/`k` or DocumentFormatter (that froze softwrap).
+    fold_closed: HashMap<ViewId, FoldContainer>,
     /// Inline placeholders shown at the end of closed fold header lines (`{...}`, `[...]`, …).
     fold_placeholders: HashMap<ViewId, Vec<InlineAnnotation>>,
     /// Set to `true` when the document is updated, reset to `false` on the next inlay hints
@@ -749,6 +752,7 @@ impl Document {
             selections: HashMap::default(),
             inlay_hints: HashMap::default(),
             fold_container: HashMap::default(),
+            fold_closed: HashMap::default(),
             fold_placeholders: HashMap::default(),
             inlay_hints_oudated: false,
             view_data: Default::default(),
@@ -2531,26 +2535,41 @@ impl Document {
         self.fold_placeholders.get(&view_id).map(Vec::as_slice)
     }
 
-    /// Rebuild smart placeholders for closed folds on `view_id`.
+    /// Rebuild closed-only motion/render snapshot + placeholders for `view_id`.
     pub fn rebuild_fold_placeholders(&mut self, view_id: ViewId) {
-        let annotations = {
-            let Some(container) = self.fold_container.get(&view_id) else {
-                self.fold_placeholders.remove(&view_id);
-                return;
-            };
-            if container.is_empty() {
-                self.fold_placeholders.remove(&view_id);
-                return;
-            }
+        let Some(container) = self.fold_container.get(&view_id).cloned() else {
+            self.fold_closed.remove(&view_id);
+            self.fold_placeholders.remove(&view_id);
+            return;
+        };
+        if container.is_empty() {
+            self.fold_closed.remove(&view_id);
+            self.fold_placeholders.remove(&view_id);
+            return;
+        }
 
+        let closed = container.closed_only();
+        if closed.is_empty() {
+            self.fold_closed.remove(&view_id);
+        } else {
+            self.fold_closed.insert(view_id, closed);
+        }
+
+        let annotations = {
             let text = self.text.slice(..);
             let mut annotations = Vec::new();
+            let closed_container = match self.fold_closed.get(&view_id) {
+                Some(c) => c,
+                None => {
+                    self.fold_placeholders.remove(&view_id);
+                    return;
+                }
+            };
 
-            let closed_folds: Vec<_> = container
+            let closed_folds: Vec<_> = closed_container
                 .start_points()
                 .iter()
-                .filter(|sfp| sfp.closed)
-                .map(|sfp| sfp.fold(container))
+                .map(|sfp| sfp.fold(closed_container))
                 .collect();
 
             for fold in &closed_folds {
@@ -2563,7 +2582,6 @@ impl Document {
                 }
 
                 let placeholder = fold_placeholder(text, *fold);
-                // Place at the end of the header line so Zed-like `fn main() {...}` appears.
                 let header_line = text.char_to_line(fold.start.header);
                 let char_idx = line_end_char_index(&text, header_line);
                 annotations.push(InlineAnnotation::new(char_idx, placeholder));
@@ -2578,6 +2596,13 @@ impl Document {
         } else {
             self.fold_placeholders.insert(view_id, annotations);
         }
+    }
+
+    /// Closed folds only — for motion/render. Open eager regions are excluded.
+    pub fn fold_closed(&self, view_id: ViewId) -> Option<&FoldContainer> {
+        self.fold_closed
+            .get(&view_id)
+            .filter(|container| !container.is_empty())
     }
 
     /// Recompute eager fold regions for `view_id` from folds.scm (+ indent fallback).

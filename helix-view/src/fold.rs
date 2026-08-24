@@ -68,21 +68,53 @@ fn syntax_byte_range_to_region(
     let last_char = end_char_excl - 1;
 
     let start_line = text.char_to_line(start_char);
-    let end_line = text.char_to_line(last_char);
+    let mut end_line = text.char_to_line(last_char);
     // Need at least one body line below the header.
     if end_line <= start_line {
         return None;
     }
 
     let header = ensure_grapheme_boundary_prev(text, text.line_to_char(start_line));
-    // Target starts after any non-whitespace still on the header line so the
-    // opener (`{` / `[`) stays visible with the placeholder.
-    let target_start = {
-        let after_header = text.line_to_char(start_line + 1);
-        // If the opener sits alone on later lines, still start at next line.
-        ensure_grapheme_boundary_prev(text, after_header)
-    };
-    let target_end = ensure_grapheme_boundary_prev(text, last_char);
+
+    // Absorb trailing closer-only lines (`})`, `);`, `]`) so they don't stay
+    // visible under the placeholder. Stop at blank lines or real content.
+    let line_count = text.len_lines();
+    while end_line + 1 < line_count {
+        let next = end_line + 1;
+        let line = text.line(next);
+        let mut only_closers = true;
+        let mut any = false;
+        for ch in line.chars() {
+            if helix_core::chars::char_is_line_ending(ch) || ch.is_whitespace() {
+                continue;
+            }
+            any = true;
+            if !matches!(ch, ']' | '}' | ')' | '>' | ',' | ';' | '.') {
+                only_closers = false;
+                break;
+            }
+        }
+        if any && only_closers {
+            end_line = next;
+        } else {
+            break;
+        }
+    }
+
+    let target_start = ensure_grapheme_boundary_prev(text, text.line_to_char(start_line + 1));
+    // Inclusive last char of the (possibly extended) end line.
+    let end_line_start = text.line_to_char(end_line);
+    let end_line_slice = text.line(end_line);
+    let mut end_excl = end_line_start + end_line_slice.len_chars();
+    while end_excl > end_line_start {
+        let ch = text.char(end_excl - 1);
+        if helix_core::chars::char_is_line_ending(ch) {
+            end_excl -= 1;
+        } else {
+            break;
+        }
+    }
+    let target_end = ensure_grapheme_boundary_prev(text, end_excl.saturating_sub(1).max(target_start));
 
     if target_start > target_end {
         return None;

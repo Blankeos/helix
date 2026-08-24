@@ -530,7 +530,7 @@ impl View {
             ));
         }
 
-        if let Some(fold_container) = doc.fold_container(self.id) {
+        if let Some(fold_container) = doc.fold_closed(self.id) {
             text_annotations.add_folds(fold_container);
         }
 
