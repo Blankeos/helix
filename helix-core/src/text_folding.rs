@@ -288,10 +288,34 @@ impl<'a> Fold<'a> {
         target: &ops::RangeInclusive<usize>,
         closed: bool,
     ) -> (StartFoldPoint, EndFoldPoint) {
-        (
-            StartFoldPoint::from_closed(text, object, header, *target.start(), closed),
-            EndFoldPoint::from(text, *target.end()),
-        )
+        // Eager syntax/indent folds: hide exactly the target lines. The
+        // truncate heuristic in block_line() is for selection folds and pushes
+        // start.line past the body (leaving the first body line + closer
+        // visible, and can invert the block → hang on j/k).
+        let force_target_lines =
+            matches!(object, FoldObject::TextObject(_) | FoldObject::Selection);
+
+        let mut start = StartFoldPoint::from_closed(text, object, header, *target.start(), closed);
+        let mut end = EndFoldPoint::from(text, *target.end());
+
+        if force_target_lines {
+            let start_line = text.char_to_line(*target.start());
+            let end_line = text.char_to_line(*target.end());
+            start.set_block(text, start_line);
+            end.set_block(text, end_line);
+        }
+
+        // Guard against inverted blocks (rewind FoldedTextItems → hang on j/k).
+        if end.line < start.line {
+            end.line = start.line;
+            end.char = start.char;
+            end.byte = start.byte;
+        }
+        if end.char < start.char {
+            end.char = start.char;
+            end.byte = start.byte;
+        }
+        (start, end)
     }
 
     pub fn new(start: &'a StartFoldPoint, end: &'a EndFoldPoint) -> Self {
@@ -494,28 +518,32 @@ impl FoldContainer {
         self.remove(text, removables);
     }
 
-    /// Moves the left side of `range` to the start of the header if it is contained in the fold.
-    /// Moves the right side of `range` to the end of the header if it is contained in the fold.
+    /// If `range` sits inside a *closed* fold body, move it onto that fold's
+    /// placeholder (end of the header line). Open folds are ignored so nested
+    /// `za` does not yank the cursor to the file root.
     pub fn throw_range_out_of_folds(&self, text: RopeSlice, range: Range) -> Range {
         let block = |fold: Fold| fold.start.char..=fold.end.char;
 
-        let from = self
-            .superest_fold_containing(range.from(), block)
-            .map(|fold| fold.start.header);
+        let placeholder_of_closed = |idx: usize| -> Option<usize> {
+            let fold = self.fold_containing(idx, block)?;
+            // Walk from innermost out; first closed wins.
+            let mut cur = Some(fold);
+            while let Some(f) = cur {
+                if f.is_closed() {
+                    let line = text.char_to_line(f.start.header);
+                    return Some(line_end_char_index(&text, line));
+                }
+                cur = f.super_fold(self);
+            }
+            None
+        };
 
-        let to = self
-            .superest_fold_containing(
-                if range.is_empty() {
-                    range.to()
-                } else {
-                    prev_grapheme_boundary(text, range.to())
-                },
-                block,
-            )
-            .map(|fold| match fold.start.char.cmp(&fold.start.target) {
-                Ordering::Greater => fold.start.target,
-                _ => fold.start.char,
-            });
+        let from = placeholder_of_closed(range.from());
+        let to = placeholder_of_closed(if range.is_empty() {
+            range.to()
+        } else {
+            prev_grapheme_boundary(text, range.to())
+        });
 
         Range::new(from.unwrap_or(range.from()), to.unwrap_or(range.to()))
             .with_direction(range.direction())
@@ -1088,13 +1116,19 @@ impl<'a> FoldAnnotations<'a> {
             }
 
             if fold_idx < idx {
-                // Past a closed fold that starts before idx — skip its body.
                 current_index = Self::skip_past_fold_body(container, current_index, fold);
                 self.current_index.set(current_index as isize);
                 continue;
             }
 
-            // fold_idx == idx && closed — hide body; skip nested starts inside.
+            // Inverted / empty blocks must not hide — they'd rewind the
+            // FoldedTextItems index and hang motion (j/k).
+            if fold.end.line < fold.start.line || fold.end.char < fold.start.char {
+                current_index += 1;
+                self.current_index.set(current_index as isize);
+                continue;
+            }
+
             let next = Self::skip_past_fold_body(container, current_index, fold);
             self.current_index.set(next as isize);
             return Some(fold);

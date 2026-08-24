@@ -2686,34 +2686,66 @@ impl Document {
 }
 
 
-/// Smart placeholder for a closed fold, based on the opening delimiter near the header.
+/// Smart placeholder for a closed fold.
+/// Header already shows the opener; we append a single `…` plus trailing
+/// closers from the fold's last line (e.g. `foo({` + `…})` → `foo({…})`).
 fn fold_placeholder(text: RopeSlice, fold: Fold<'_>) -> Cow<'static, str> {
-    // Prefer the last non-whitespace character on the header line.
+    use helix_core::chars::char_is_line_ending;
+
     let header_line = text.char_to_line(fold.start.header);
     let line_start = text.line_to_char(header_line);
-    let end = line_end_char_index(&text, header_line);
+    let header_end = line_end_char_index(&text, header_line);
 
-    let mut opening = None;
-    let mut i = end;
-    while i > line_start {
-        i -= 1;
-        let ch = text.char(i);
-        if ch.is_whitespace() || helix_core::chars::char_is_line_ending(ch) {
-            continue;
+    let mut opener = None;
+    for i in line_start..header_end {
+        match text.char(i) {
+            c @ ('[' | '{' | '(' | '<') => opener = Some(c),
+            _ => {}
         }
-        opening = Some(ch);
-        break;
     }
 
-    // Header lines usually already include the opening delimiter (`fn main() {`),
-    // so append only the ellipsis + closer to render as `{...}` / `[...]` / `(...)`.
-    match opening {
-        Some('[') => Cow::Borrowed("...]"),
-        Some('{') => Cow::Borrowed("...}"),
-        Some('(') => Cow::Borrowed("...)"),
-        Some('<') => Cow::Borrowed("...>"),
-        _ => Cow::Borrowed(" …"),
+    // Closers / punctuation on the fold's last line (`]`, `})`, `);`, …).
+    let end_line = text.char_to_line(fold.end.target);
+    let end_line_start = text.line_to_char(end_line);
+    let line = text.line(end_line);
+    let mut line_end = end_line_start + line.len_chars();
+    while line_end > end_line_start {
+        let ch = text.char(line_end - 1);
+        if char_is_line_ending(ch) {
+            line_end -= 1;
+        } else {
+            break;
+        }
     }
+
+    let mut k = line_end;
+    while k > end_line_start {
+        let ch = text.char(k - 1);
+        if matches!(ch, ']' | '}' | ')' | '>' | ',' | ';' | '.') || ch.is_whitespace() {
+            k -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut closers = String::new();
+    for idx in k..line_end {
+        let ch = text.char(idx);
+        if !ch.is_whitespace() {
+            closers.push(ch);
+        }
+    }
+
+    if closers.is_empty() {
+        closers.push(match opener {
+            Some('[') => ']',
+            Some('{') => '}',
+            Some('(') => ')',
+            Some('<') => '>',
+            _ => return Cow::Borrowed("…"),
+        });
+    }
+
+    Cow::Owned(format!("…{closers}"))
 }
 
 #[derive(Debug, Default)]

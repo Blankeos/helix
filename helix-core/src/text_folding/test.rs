@@ -164,14 +164,17 @@ fn fold_container_remove_by_selection() {
 fn fold_container_throw_range_out_of_folds() {
     let container = &FoldContainer::from(*TEXT_SAMPLE, fold_points());
 
-    // line from, line to, expected (line from, line to)
+    // Cursor inside a closed fold body lands on the header line end (placeholder).
+    // Values are line_end_char_index of the innermost closed fold's header.
     let cases = [
-        ((1, 1), Range::new(0, 16)),       // (0, 0)
-        ((4, 4), Range::new(34, 50)),      // (3, 3)
-        ((1, 4), Range::new(0, 50)),       // (0, 3)
-        ((19, 63), Range::new(67, 827)),   // (6, 62)
-        ((44, 10), Range::new(576, 67)),   // (39, 6)
-        ((77, 45), Range::new(1009, 558)), // (72, 39)
+        ((1, 1), Range::new(15, 15)),     // fold0 header 0
+        ((4, 4), Range::new(49, 49)),     // fold1 header 3
+        ((1, 4), Range::new(15, 49)),     // fold0 / fold1
+        // line 19 is before fold5's first non-ws, so innermost closed is fold2
+        ((19, 63), Range::new(82, 826)),  // fold2 header 6 / fold18 header 62
+        ((44, 10), Range::new(592, 116)), // fold13 header 41 / fold3 header 8
+        // Range::new(77_start, 45_end) is Backward: from=45→fold13, to=prev(77)=line76→fold20
+        ((77, 45), Range::new(988, 592)),
     ];
 
     for (case_idx, ((from, to), expected)) in cases.into_iter().enumerate() {

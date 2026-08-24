@@ -360,7 +360,8 @@ impl<'a, Items: TextItems<'a>> FoldedTextItems<'a, Items> {
 
         self.idx -= 1;
         if let Some(position) = Items::consume_prev(self.annotations, self.idx) {
-            self.idx = position;
+            // Never move forward while going backward (inverted folds hang otherwise).
+            self.idx = position.min(self.idx);
             self.items = Items::at(self.slice, self.idx);
 
             return self.prev_impl();
@@ -382,7 +383,8 @@ impl<'a, Items: TextItems<'a>> FoldedTextItems<'a, Items> {
         }
 
         if let Some(position) = Items::consume_next(self.annotations, self.idx) {
-            self.idx = position + 1;
+            // Never rewind — inverted folds used to hang j/k here.
+            self.idx = position.saturating_add(1).max(self.idx + 1);
             self.items = Items::at(self.slice, self.idx);
 
             return self.next_impl();

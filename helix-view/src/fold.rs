@@ -61,39 +61,29 @@ fn syntax_byte_range_to_region(
     }
 
     let start_char = text.byte_to_char(byte_start);
-    let end_char = text.byte_to_char(byte_end); // exclusive
-    if end_char <= start_char {
+    // byte_end is exclusive — last char of the node (includes closing `}` / `]`).
+    let end_char_excl = text.byte_to_char(byte_end);
+    if end_char_excl <= start_char {
         return None;
     }
+    let last_char = end_char_excl - 1;
 
     let start_line = text.char_to_line(start_char);
-    let end_line = text.char_to_line(end_char.saturating_sub(1));
+    let end_line = text.char_to_line(last_char);
+    // Need at least one body line below the header.
     if end_line <= start_line {
         return None;
     }
 
     let header = ensure_grapheme_boundary_prev(text, text.line_to_char(start_line));
-    let target_start = ensure_grapheme_boundary_prev(text, text.line_to_char(start_line + 1));
-
-    let line_start = text.line_to_char(end_line);
-    let line = text.line(end_line);
-    let raw_end = match line.last_non_whitespace_char() {
-        Some(off) => line_start + off,
-        None => {
-            // Blank / whitespace-only line: last content char before line ending.
-            let mut end = line_start + line.len_chars();
-            while end > line_start {
-                let ch = text.char(end - 1);
-                if helix_core::chars::char_is_line_ending(ch) {
-                    end -= 1;
-                } else {
-                    break;
-                }
-            }
-            end.saturating_sub(1).max(target_start)
-        }
+    // Target starts after any non-whitespace still on the header line so the
+    // opener (`{` / `[`) stays visible with the placeholder.
+    let target_start = {
+        let after_header = text.line_to_char(start_line + 1);
+        // If the opener sits alone on later lines, still start at next line.
+        ensure_grapheme_boundary_prev(text, after_header)
     };
-    let target_end = ensure_grapheme_boundary_prev(text, raw_end);
+    let target_end = ensure_grapheme_boundary_prev(text, last_char);
 
     if target_start > target_end {
         return None;
