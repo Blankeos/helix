@@ -358,8 +358,10 @@ impl<'a, Items: TextItems<'a>> FoldedTextItems<'a, Items> {
             return None;
         }
 
-        self.idx -= 1;
-        if let Some(position) = Items::consume_prev(self.annotations, self.idx) {
+        // Step back by a full item (grapheme boundary / char / line) — never
+        // `idx - 1` for graphemes, which lands mid-cluster and panics in F/FZ.
+        self.idx = Items::prev_index(self.slice, self.idx);
+        if let Some(position) = Items::consume_prev(self.annotations, self.slice, self.idx) {
             // Never move forward while going backward (inverted folds hang otherwise).
             self.idx = position.min(self.idx);
             self.items = Items::at(self.slice, self.idx);
@@ -382,9 +384,10 @@ impl<'a, Items: TextItems<'a>> FoldedTextItems<'a, Items> {
             return None;
         }
 
-        if let Some(position) = Items::consume_next(self.annotations, self.idx) {
+        if let Some(resume) = Items::consume_next(self.annotations, self.slice, self.idx) {
+            // `consume_next` returns the index to resume at (already past the fold).
             // Never rewind — inverted folds used to hang j/k here.
-            self.idx = position.saturating_add(1).max(self.idx + 1);
+            self.idx = resume.max(self.idx.saturating_add(1));
             self.items = Items::at(self.slice, self.idx);
 
             return self.next_impl();
@@ -396,7 +399,8 @@ impl<'a, Items: TextItems<'a>> FoldedTextItems<'a, Items> {
             .items
             .next_impl()
             .expect("The `idx` field must equal the item index.");
-        self.idx += 1;
+        // Advance by the item's real span (1 for chars/lines; len_bytes for graphemes).
+        self.idx += Items::item_stride(&result);
 
         Some(result)
     }
@@ -421,8 +425,14 @@ trait TextItems<'a>: Iterator {
     fn len(slice: RopeSlice) -> usize;
     fn prev_impl(&mut self) -> Option<Self::Item>;
     fn next_impl(&mut self) -> Option<Self::Item>;
-    fn consume_prev(annotations: &FoldAnnotations, idx: usize) -> Option<usize>;
-    fn consume_next(annotations: &FoldAnnotations, idx: usize) -> Option<usize>;
+    /// Index of the previous item before `idx` (chars/lines: idx-1; graphemes: prev boundary).
+    fn prev_index(slice: RopeSlice, idx: usize) -> usize;
+    /// How much to advance `idx` after yielding `item`.
+    fn item_stride(item: &Self::Item) -> usize;
+    /// If `idx` is the inclusive end of a closed fold, return the fold start index.
+    fn consume_prev(annotations: &FoldAnnotations, slice: RopeSlice, idx: usize) -> Option<usize>;
+    /// If `idx` is the start of a closed fold, return the index to resume after it.
+    fn consume_next(annotations: &FoldAnnotations, slice: RopeSlice, idx: usize) -> Option<usize>;
 }
 
 impl<'a> TextItems<'a> for Chars<'a> {
@@ -446,16 +456,24 @@ impl<'a> TextItems<'a> for Chars<'a> {
         self.next()
     }
 
-    fn consume_prev(annotations: &FoldAnnotations, char_idx: usize) -> Option<usize> {
+    fn prev_index(_slice: RopeSlice, idx: usize) -> usize {
+        idx.saturating_sub(1)
+    }
+
+    fn item_stride(_item: &Self::Item) -> usize {
+        1
+    }
+
+    fn consume_prev(annotations: &FoldAnnotations, _slice: RopeSlice, char_idx: usize) -> Option<usize> {
         annotations
             .consume_prev(char_idx, |fold| fold.end.char)
             .map(|fold| fold.start.char)
     }
 
-    fn consume_next(annotations: &FoldAnnotations, char_idx: usize) -> Option<usize> {
+    fn consume_next(annotations: &FoldAnnotations, slice: RopeSlice, char_idx: usize) -> Option<usize> {
         annotations
             .consume_next(char_idx, |fold| fold.start.char)
-            .map(|fold| fold.end.char)
+            .map(|fold| fold.end.char.saturating_add(1).min(slice.len_chars()))
     }
 }
 
@@ -480,16 +498,29 @@ impl<'a> TextItems<'a> for RopeGraphemes<'a> {
         self.next()
     }
 
-    fn consume_prev(annotations: &FoldAnnotations, byte_idx: usize) -> Option<usize> {
+    fn prev_index(slice: RopeSlice, idx: usize) -> usize {
+        slice.prev_grapheme_boundary(idx)
+    }
+
+    fn item_stride(item: &Self::Item) -> usize {
+        item.len_bytes()
+    }
+
+    fn consume_prev(annotations: &FoldAnnotations, slice: RopeSlice, byte_idx: usize) -> Option<usize> {
+        // `byte_idx` may be any byte of the fold's last grapheme (not only end.byte)
+        // after `idx -= 1` from the resume position.
+        let char_idx = slice.byte_to_char(byte_idx);
         annotations
-            .consume_prev(byte_idx, |fold| fold.end.byte)
+            .consume_prev(char_idx, |fold| fold.end.char)
             .map(|fold| fold.start.byte)
     }
 
-    fn consume_next(annotations: &FoldAnnotations, byte_idx: usize) -> Option<usize> {
+    fn consume_next(annotations: &FoldAnnotations, slice: RopeSlice, byte_idx: usize) -> Option<usize> {
+        // Resume on the next grapheme boundary — `end.byte + 1` can land mid-cluster
+        // (multi-byte UTF-8) and panic inside unicode-segmentation / FZ find.
         annotations
             .consume_next(byte_idx, |fold| fold.start.byte)
-            .map(|fold| fold.end.byte)
+            .map(|fold| slice.next_grapheme_boundary(fold.end.byte))
     }
 }
 
@@ -514,15 +545,23 @@ impl<'a> TextItems<'a> for Lines<'a> {
         self.next()
     }
 
-    fn consume_prev(annotations: &FoldAnnotations, line_idx: usize) -> Option<usize> {
+    fn prev_index(_slice: RopeSlice, idx: usize) -> usize {
+        idx.saturating_sub(1)
+    }
+
+    fn item_stride(_item: &Self::Item) -> usize {
+        1
+    }
+
+    fn consume_prev(annotations: &FoldAnnotations, _slice: RopeSlice, line_idx: usize) -> Option<usize> {
         annotations
             .consume_prev(line_idx, |fold| fold.end.line)
             .map(|fold| fold.start.line)
     }
 
-    fn consume_next(annotations: &FoldAnnotations, line_idx: usize) -> Option<usize> {
+    fn consume_next(annotations: &FoldAnnotations, slice: RopeSlice, line_idx: usize) -> Option<usize> {
         annotations
             .consume_next(line_idx, |fold| fold.start.line)
-            .map(|fold| fold.end.line)
+            .map(|fold| fold.end.line.saturating_add(1).min(slice.len_lines()))
     }
 }

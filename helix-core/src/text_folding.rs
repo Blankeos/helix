@@ -256,9 +256,20 @@ impl EndFoldPoint {
     }
 
     /// Sets `byte`, `char`, `line` fields.
+    ///
+    /// `char`/`byte` are the inclusive end of the folded block. When the line
+    /// has no trailing newline, `line_end_*_index` equals `len_*` (past the
+    /// last char) — clamp to the previous grapheme so reverse folded walks
+    /// (FZ) can match `consume_prev`.
     fn set_block(&mut self, text: RopeSlice, line: usize) {
-        self.byte = line_end_byte_index(&text, line);
-        self.char = line_end_char_index(&text, line);
+        let line_start = text.line_to_char(line);
+        let line_end = line_end_char_index(&text, line);
+        self.char = if line_end == text.len_chars() && line_end > line_start {
+            prev_grapheme_boundary(text, line_end)
+        } else {
+            line_end
+        };
+        self.byte = text.char_to_byte(self.char);
         self.line = line;
     }
 }
