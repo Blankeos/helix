@@ -838,6 +838,49 @@ impl FoldContainer {
                     None => end_line = line, // blank inside block
                 }
             }
+            // Include a same-indent closer trailer (`</>`, `</div>`, `}`, `),`)
+            // so indent fallback covers the closing line like syntax folds do.
+            if end_line + 1 < line_count {
+                if let Some(ind) = indent_of(end_line + 1) {
+                    if ind == start_indent {
+                        let line = text.line(end_line + 1);
+                        let mut any = false;
+                        let mut ok = true;
+                        let mut first = None;
+                        for ch in line.chars() {
+                            if char_is_line_ending(ch) || ch.is_whitespace() {
+                                continue;
+                            }
+                            if first.is_none() {
+                                first = Some(ch);
+                            }
+                            any = true;
+                            let allowed = matches!(
+                                ch,
+                                ']' | '}'
+                                    | ')'
+                                    | '>'
+                                    | '/'
+                                    | '<'
+                                    | ','
+                                    | ';'
+                                    | '.'
+                                    | '-'
+                                    | ':'
+                            ) || ch.is_ascii_alphanumeric();
+                            if !allowed {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        let looks_like_closer =
+                            matches!(first, Some(')' | ']' | '}' | '<'));
+                        if any && ok && looks_like_closer {
+                            end_line += 1;
+                        }
+                    }
+                }
+            }
             if end_line <= start_line {
                 continue;
             }

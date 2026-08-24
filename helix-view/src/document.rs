@@ -2785,6 +2785,26 @@ fn fold_placeholder(text: RopeSlice, fold: Fold<'_>) -> Cow<'static, str> {
         s
     };
 
+    // If we know the opener, keep only the matching closer onward so a
+    // paren fold never surfaces a JSX `</>` (indent-fallback footgun).
+    if let Some(opener) = opener {
+        let matching = match opener {
+            '[' => ']',
+            '{' => '}',
+            '(' => ')',
+            '<' => '<', // closing tags start with '<' (`</>`, `</div>`)
+            _ => '\0',
+        };
+        if matching != '\0' {
+            if let Some(pos) = closers.find(matching) {
+                closers = closers[pos..].to_string();
+            } else if opener != '<' {
+                closers.clear();
+                closers.push(matching);
+            }
+        }
+    }
+
     if closers.is_empty() {
         closers.push(match opener {
             Some('[') => ']',
