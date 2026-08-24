@@ -1042,28 +1042,24 @@ impl<'a> FoldAnnotations<'a> {
             return;
         };
 
-        // Advance past open folds — only closed superest folds hide content.
+        // Land on the first closed fold at/after idx (nested closed still hides
+        // when ancestors are open). Always advance by start_points index.
         let mut new_index = container
             .start_points
             .partition_point(|sfp| get_idx(sfp.fold(container)) < idx);
 
         while let Some(sfp) = container.start_points.get(new_index) {
-            let fold = sfp.fold(container);
-            if fold.is_superest() && fold.is_closed() && get_idx(fold) >= idx {
+            if sfp.closed {
                 break;
             }
-            // Skip open / nested folds that don't hide.
-            if get_idx(fold) < idx || !fold.is_closed() || !fold.is_superest() {
-                new_index = fold.end_idx() + 1;
-                continue;
-            }
-            break;
+            new_index += 1;
         }
 
         self.current_index.set(new_index as isize);
     }
 
-    /// Returns the next *closed* superest fold if `idx` is equal to `get_idx(fold)`.
+    /// Returns the next *closed* fold if `idx` equals `get_idx(fold)`.
+    /// Nested closed folds hide even when an ancestor is open.
     pub fn consume_next(
         &self,
         idx: usize,
@@ -1072,7 +1068,6 @@ impl<'a> FoldAnnotations<'a> {
         let container = self.container()?;
         let mut current_index: usize = self.current_index.get().try_into().ok()?;
 
-        // Skip open folds until we find a closed one at idx (or past it).
         loop {
             let fold = container
                 .start_points
@@ -1086,51 +1081,57 @@ impl<'a> FoldAnnotations<'a> {
                 return None;
             }
 
-            if !fold.is_closed() || !fold.is_superest() {
-                current_index = fold.end_idx() + 1;
+            if !fold.is_closed() {
+                current_index += 1;
                 self.current_index.set(current_index as isize);
                 continue;
             }
 
             if fold_idx < idx {
-                let msg = format!(
-                    "Unexpected fold.\n\
-                    idx = {idx}\n\
-                    fold index = {fold_idx}\n\
-                    fold = {fold:#?}"
-                );
-                if cfg!(debug_assertions) {
-                    panic!("{msg}");
-                } else {
-                    log::error!("{msg}");
-                }
-                current_index = fold.end_idx() + 1;
+                // Past a closed fold that starts before idx — skip its body.
+                current_index = Self::skip_past_fold_body(container, current_index, fold);
                 self.current_index.set(current_index as isize);
                 continue;
             }
 
-            // fold_idx == idx && closed && superest
-            self.current_index.set(fold.end_idx() as isize + 1);
+            // fold_idx == idx && closed — hide body; skip nested starts inside.
+            let next = Self::skip_past_fold_body(container, current_index, fold);
+            self.current_index.set(next as isize);
             return Some(fold);
         }
     }
 
-    /// Returns the previous *closed* fold if `idx` is equal to `get_idx(fold)`.
-    pub fn consume_prev(&self, idx: usize, mut get_idx: impl FnMut(Fold) -> usize) -> Option<Fold> {
+    /// Advance start_points index past `fold` and every fold starting inside it.
+    fn skip_past_fold_body(
+        container: &FoldContainer,
+        from_start_idx: usize,
+        fold: Fold<'_>,
+    ) -> usize {
+        let body_end = fold.end.target;
+        let mut i = from_start_idx + 1;
+        while let Some(sfp) = container.start_points.get(i) {
+            if sfp.target <= body_end {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        i
+    }
+
+    /// Returns the previous *closed* fold if `idx` equals `get_idx(fold)`.
+    pub fn consume_prev(&self, idx: usize, mut get_idx: impl FnMut(Fold) -> usize) -> Option<Fold<'_>> {
         let container = self.container()?;
         let mut current_index: isize = self.current_index.get() - 1;
 
         loop {
             let Ok(ci) = usize::try_from(current_index) else {
-                self.current_index.set(current_index + 1);
+                self.current_index.set(0);
                 return None;
             };
-            let fold = match container.end_points.get(ci).map(|efp| efp.fold(container)) {
-                Some(f) => f,
-                None => {
-                    self.current_index.set(current_index + 1);
-                    return None;
-                }
+            let Some(fold) = container.end_points.get(ci).map(|efp| efp.fold(container)) else {
+                self.current_index.set(0);
+                return None;
             };
 
             let fold_idx = get_idx(fold);
@@ -1140,24 +1141,13 @@ impl<'a> FoldAnnotations<'a> {
                 return None;
             }
 
-            if !fold.is_closed() || !fold.is_superest() {
-                current_index = fold.start_idx() as isize - 1;
+            if !fold.is_closed() {
+                current_index -= 1;
                 continue;
             }
 
             if fold_idx > idx {
-                let msg = format!(
-                    "Unexpected fold.\n\
-                    idx = {idx}\n\
-                    fold idx = {fold_idx}\n\
-                    fold = {fold:#?}"
-                );
-                if cfg!(debug_assertions) {
-                    panic!("{msg}");
-                } else {
-                    log::error!("{msg}");
-                }
-                current_index = fold.start_idx() as isize - 1;
+                current_index -= 1;
                 continue;
             }
 
@@ -1187,7 +1177,20 @@ impl<'a> FoldAnnotations<'a> {
             .start_points_in_range(line_range, |sfp| sfp.line)
             .iter()
             .map(|sfp| sfp.fold(container))
-            .filter(|fold| fold.is_superest() && fold.is_closed())
+            .filter(|fold| {
+                if !fold.is_closed() {
+                    return false;
+                }
+                // Skip if nested inside another closed fold (already counted).
+                let mut ancestor = fold.super_fold(container);
+                while let Some(a) = ancestor {
+                    if a.is_closed() {
+                        return false;
+                    }
+                    ancestor = a.super_fold(container);
+                }
+                true
+            })
             .map(|fold| fold.end.line - fold.start.line + 1)
             .sum()
     }
