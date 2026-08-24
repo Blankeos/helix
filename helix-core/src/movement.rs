@@ -136,21 +136,33 @@ pub fn move_vertically(
     for _ in 0..count {
         match dir {
             Direction::Forward => {
-                new_line_idx += 1;
+                let prev = new_line_idx;
+                new_line_idx = new_line_idx.saturating_add(1);
                 if let Some(fold) = annotations
                     .folds
                     .consume_next(new_line_idx, |fold| fold.start.line)
                 {
-                    new_line_idx = fold.end.line + 1
+                    // Only jump when the closed fold actually starts on this line.
+                    // Never move backward / stay put (that froze `j`).
+                    if fold.start.line == new_line_idx && fold.end.line >= fold.start.line {
+                        new_line_idx = fold.end.line.saturating_add(1).max(prev + 1);
+                    } else {
+                        new_line_idx = prev + 1;
+                    }
+                }
+                if new_line_idx <= prev {
+                    new_line_idx = prev + 1;
                 }
             }
             Direction::Backward => {
+                let prev = new_line_idx;
                 new_line_idx = new_line_idx.saturating_sub(1);
                 if let Some(fold) = annotations
                     .folds
                     .consume_prev(new_line_idx, |fold| fold.end.line)
                 {
-                    new_line_idx = (fold).start.line - 1;
+                    // start.line is at least 0; never move forward while going up.
+                    new_line_idx = fold.start.line.saturating_sub(1).min(prev.saturating_sub(1));
                 }
             }
         }

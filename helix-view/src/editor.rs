@@ -101,8 +101,6 @@ impl Default for GutterConfig {
             layout: vec![
                 GutterType::Diagnostics,
                 GutterType::Spacer,
-                GutterType::Folds,
-                GutterType::Spacer,
                 GutterType::LineNumbers,
                 GutterType::Spacer,
                 GutterType::Diff,

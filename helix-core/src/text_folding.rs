@@ -300,18 +300,26 @@ impl<'a> Fold<'a> {
 
         if force_target_lines {
             let start_line = text.char_to_line(*target.start());
-            let end_line = text.char_to_line(*target.end());
-            start.set_block(text, start_line);
-            end.set_block(text, end_line);
+            let end_line = text.char_to_line(*target.end()).max(start_line);
+            // Hide from the first char of start_line through the last char of
+            // end_line (not the line *start* — that left `})` visible).
+            start.line = start_line;
+            start.char = text.line_to_char(start_line);
+            start.byte = text.char_to_byte(start.char);
+
+            end.line = end_line;
+            let line_end = line_end_char_index(&text, end_line);
+            end.char = if line_end > text.line_to_char(end_line) {
+                prev_grapheme_boundary(text, line_end)
+            } else {
+                text.line_to_char(end_line)
+            };
+            end.byte = text.char_to_byte(end.char);
         }
 
         // Guard against inverted blocks (rewind FoldedTextItems → hang on j/k).
-        if end.line < start.line {
+        if end.line < start.line || end.char < start.char {
             end.line = start.line;
-            end.char = start.char;
-            end.byte = start.byte;
-        }
-        if end.char < start.char {
             end.char = start.char;
             end.byte = start.byte;
         }

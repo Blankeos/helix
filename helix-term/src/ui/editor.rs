@@ -1266,6 +1266,43 @@ impl EditorView {
                     let prev_view_id = view!(editor).id;
                     let doc = doc_mut!(editor, &view!(editor, view_id).doc);
 
+                    // Zed-style: click the fold placeholder (`…`) to unfold.
+                    let unfolded = {
+                        let text = doc.text().slice(..);
+                        let line = text.char_to_line(pos);
+                        let header_end = helix_core::line_ending::line_end_char_index(&text, line);
+                        // Placeholder sits at header line end; also accept clicks near it.
+                        let on_placeholder = pos >= header_end.saturating_sub(1);
+                        if on_placeholder {
+                            let start_idx = doc.fold_container(view_id).and_then(|container| {
+                                container
+                                    .start_points()
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, sfp)| {
+                                        sfp.closed && text.char_to_line(sfp.header) == line
+                                    })
+                                    .map(|(idx, _)| idx)
+                                    .max_by_key(|&idx| container.depth(idx))
+                            });
+                            if let Some(start_idx) = start_idx {
+                                doc.with_fold_container_mut(view_id, |c| {
+                                    c.set_closed(start_idx, false)
+                                });
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if unfolded {
+                        let (view, doc) = current!(cxt.editor);
+                        doc.sync_cursor_after_fold_change(view);
+                        return EventResult::Consumed(None);
+                    }
+
                     if modifiers == KeyModifiers::ALT {
                         let selection = doc.selection(view_id).clone();
                         doc.set_selection(view_id, selection.push(Range::point(pos)));
@@ -1296,18 +1333,6 @@ impl EditorView {
 
                     let (view, doc) = current!(cxt.editor);
 
-                    // Map gutter x to a GutterType column.
-                    let mut gutter_x = 0usize;
-                    let mut clicked_gutter = None;
-                    for gutter_type in view.gutters() {
-                        let width = gutter_type.width(view, doc);
-                        if coords.col >= gutter_x && coords.col < gutter_x + width {
-                            clicked_gutter = Some(*gutter_type);
-                            break;
-                        }
-                        gutter_x += width;
-                    }
-
                     // Use column 0 so softwrap / gutter x doesn't skew the document line.
                     let Some(char_idx) =
                         view.pos_at_visual_coords(doc, coords.row as u16, 0, true)
@@ -1315,31 +1340,6 @@ impl EditorView {
                         return EventResult::Ignored(None);
                     };
                     let line = doc.text().char_to_line(char_idx);
-
-                    if clicked_gutter == Some(helix_view::editor::GutterType::Folds) {
-                        let view_id = view.id;
-                        let text = doc.text().slice(..);
-                        let start_idx = doc.fold_container(view_id).and_then(|container| {
-                            container
-                                .start_points()
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, sfp)| text.char_to_line(sfp.header) == line)
-                                .map(|(idx, _)| idx)
-                                .max_by_key(|&idx| container.depth(idx))
-                        });
-                        if let Some(start_idx) = start_idx {
-                            let toggled = doc.with_fold_container_mut(view_id, |container| {
-                                container.toggle_closed(start_idx)
-                            });
-                            if toggled {
-                                let (view, doc) = current!(cxt.editor);
-                                doc.sync_cursor_after_fold_change(view);
-                            }
-                            return EventResult::Consumed(None);
-                        }
-                        return EventResult::Ignored(None);
-                    }
 
                     let Some(path) = doc.path().map(ToOwned::to_owned) else {
                         return EventResult::Ignored(None);

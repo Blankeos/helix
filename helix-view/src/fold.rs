@@ -6,7 +6,6 @@ use helix_core::graphemes::ensure_grapheme_boundary_prev;
 use helix_core::syntax::Loader;
 use helix_core::text_folding::{FoldContainer, FoldObject};
 use helix_core::RopeSlice;
-use helix_stdx::rope::RopeSliceExt;
 
 use crate::Document;
 
