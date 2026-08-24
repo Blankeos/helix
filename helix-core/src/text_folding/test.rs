@@ -502,3 +502,97 @@ fn fold_container_update_by_transaction() {
     }
 }
 
+#[test]
+fn fold_to_level_closes_exact_depth() {
+    use crate::Rope;
+    // Nested folds: root depth 0, child depth 1, grandchild depth 2.
+    let text = Rope::from("{\n  {\n    {\n      x\n    }\n  }\n}\n");
+    let slice = text.slice(..);
+    let regions = [
+        // root body lines 1..=5
+        (0usize, 1..=text.line_to_char(6) - 1),
+        // mid body lines 2..=4
+        (text.line_to_char(1), text.line_to_char(2)..=text.line_to_char(5) - 1),
+        // inner body line 3
+        (text.line_to_char(2), text.line_to_char(3)..=text.line_to_char(4) - 1),
+    ];
+    let points: Vec<_> = regions
+        .into_iter()
+        .map(|(header, target)| {
+            Fold::new_points_closed(slice, FoldObject::TextObject("object"), header, &target, false)
+        })
+        .collect();
+    let mut container = FoldContainer::from(slice, points);
+    assert_eq!(container.depth(0), 0);
+    assert_eq!(container.depth(1), 1);
+    assert_eq!(container.depth(2), 2);
+
+    container.fold_to_level(1);
+    assert!(container.start_points()[0].closed);
+    assert!(!container.start_points()[1].closed);
+    assert!(!container.start_points()[2].closed);
+
+    container.fold_to_level(2);
+    assert!(!container.start_points()[0].closed);
+    assert!(container.start_points()[1].closed);
+    assert!(!container.start_points()[2].closed);
+
+    container.fold_to_level(3);
+    assert!(!container.start_points()[0].closed);
+    assert!(!container.start_points()[1].closed);
+    assert!(container.start_points()[2].closed);
+}
+
+#[test]
+fn normalize_keeps_syntax_fold_target_lines() {
+    use crate::Rope;
+    // Props object fold ends on line 5; paren body starts on line 6.
+    // Selection-style normalize used to bump the paren fold to line 7.
+    let src = concat!(
+        "const ErrorDisplay = (props: {\n",
+        "  code: string\n",
+        "  title: string\n",
+        "  message: string\n",
+        "  children?: JSX.Element\n",
+        "}) => (\n",
+        "  <div class=\"outer\">\n",
+        "    <h1>x</h1>\n",
+        "  </div>\n",
+        ")\n",
+    );
+    let text = Rope::from(src);
+    let slice = text.slice(..);
+    let props_header = 0usize;
+    let props_target = text.line_to_char(1)..=(text.line_to_char(5) + 1); // `{` .. `}`
+    let paren_header = text.line_to_char(5);
+    let paren_target = text.line_to_char(6)..=(text.len_chars() - 2);
+
+    let points = vec![
+        Fold::new_points_closed(
+            slice,
+            FoldObject::TextObject("object"),
+            props_header,
+            &props_target,
+            false,
+        ),
+        Fold::new_points_closed(
+            slice,
+            FoldObject::TextObject("paren"),
+            paren_header,
+            &paren_target,
+            false,
+        ),
+    ];
+    let container = FoldContainer::from(slice, points);
+    let paren = container.start_points()[1].fold(&container);
+    assert_eq!(
+        paren.start.line, 6,
+        "syntax paren fold must hide from first body line, got start.line={}",
+        paren.start.line
+    );
+    assert!(
+        paren.end.line >= 8,
+        "paren fold should cover through closing paren line, end.line={}",
+        paren.end.line
+    );
+}

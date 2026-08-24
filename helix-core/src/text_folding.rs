@@ -669,8 +669,11 @@ impl FoldContainer {
         false
     }
 
-    /// Close folds with nesting depth `< level`. Level 0 opens all.
-    /// `z1` → level 1 closes outermost (depth 0) only.
+    /// Fold at an exact nesting level (Zed `FoldAtLevel`).
+    ///
+    /// Levels are 1-based: `z1` closes outermost folds (depth 0), `z2` closes
+    /// their children, etc. Shallower/deeper folds are opened first so the
+    /// chosen level is actually visible (otherwise an outer `{…}` hides it).
     pub fn fold_to_level(&mut self, level: usize) {
         if level == 0 {
             self.unfold_all();
@@ -678,7 +681,8 @@ impl FoldContainer {
         }
         for i in 0..self.start_points.len() {
             let d = self.depth(i);
-            self.start_points[i].closed = d < level;
+            // depth 0 ↔ level 1
+            self.start_points[i].closed = d + 1 == level;
         }
     }
 
@@ -1020,9 +1024,15 @@ impl FoldContainer {
         let mut removables = Vec::new();
         for i in 0..self.len() {
             let fold = self.start_points[i].fold(self);
+            let is_textobject = matches!(fold.start.object, FoldObject::TextObject(_));
 
-            // get the start line of the block
-            let block_start = {
+            // Selection folds use the truncate heuristic + adjacent-fold bump so
+            // manual folds don't leave a sticky trailer line. Syntax folds must
+            // keep the target span: re-applying block_line() here was pushing
+            // `) => (` paren folds past their first body line (visible JSX leak).
+            let block_start = if is_textobject {
+                text.char_to_line(fold.start.target)
+            } else {
                 let init = fold.start.block_line(text);
                 self.start_points
                     .iter()
@@ -1057,7 +1067,11 @@ impl FoldContainer {
                 continue;
             }
 
-            let block_end = fold.end.block_line(text);
+            let block_end = if is_textobject {
+                text.char_to_line(fold.end.target)
+            } else {
+                fold.end.block_line(text)
+            };
 
             if block_start > block_end {
                 removables.push(i);
@@ -1069,6 +1083,19 @@ impl FoldContainer {
 
             sfp.set_block(text, block_start);
             efp.set_block(text, block_end);
+
+            // Keep the header line visible for syntax folds: placeholder is an
+            // inline annotation at `header`, while the folded block starts on
+            // the target line (often the same line as a mid-line opener).
+            if is_textobject {
+                let start_line = text.char_to_line(sfp.target);
+                sfp.line = start_line;
+                sfp.char = text.line_to_char(start_line);
+                sfp.byte = text.char_to_byte(sfp.char);
+                if efp.line < sfp.line || efp.char < sfp.char {
+                    efp.set_block(text, sfp.line);
+                }
+            }
         }
 
         removables

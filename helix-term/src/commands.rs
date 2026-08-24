@@ -7478,7 +7478,7 @@ fn fold_to_level_impl(cx: &mut Context, level: usize) {
     doc.sync_cursor_after_fold_change(view);
 }
 
-/// Close folds shallower than `cx.count` (default 1). Useful as `:fold-level`.
+/// Close folds at exact nesting level `cx.count` (default 1). Useful as `:fold-level`.
 fn fold_level(cx: &mut Context) {
     let level = cx.count.map(|c| c.get()).unwrap_or(1);
     fold_to_level_impl(cx, level);
