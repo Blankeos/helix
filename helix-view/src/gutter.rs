@@ -30,6 +30,7 @@ impl GutterType {
             GutterType::Diagnostics => {
                 diagnostics_or_breakpoints(editor, doc, view, theme, is_focused)
             }
+            GutterType::Folds => folds(editor, doc, view, theme, is_focused),
             GutterType::LineNumbers => line_numbers(editor, doc, view, theme, is_focused),
             GutterType::Spacer => padding(editor, doc, view, theme, is_focused),
             GutterType::Diff => diff(editor, doc, view, theme, is_focused),
@@ -40,6 +41,7 @@ impl GutterType {
     pub fn width(self, view: &View, doc: &Document) -> usize {
         match self {
             GutterType::Diagnostics => 1,
+            GutterType::Folds => 1,
             GutterType::LineNumbers => line_numbers_width(view, doc),
             GutterType::Spacer => 1,
             GutterType::Diff => 1,
@@ -289,6 +291,56 @@ pub fn padding<'doc>(
     _is_focused: bool,
 ) -> GutterFn<'doc> {
     Box::new(|_line: usize, _selected: bool, _first_visual_line: bool, _out: &mut String| None)
+}
+
+pub fn folds<'doc>(
+    _editor: &'doc Editor,
+    doc: &'doc Document,
+    view: &View,
+    theme: &Theme,
+    _is_focused: bool,
+) -> GutterFn<'doc> {
+    let style = theme
+        .try_get("ui.gutter.fold")
+        .unwrap_or_else(|| theme.get("ui.linenr"));
+    let fold_container = doc.fold_container(view.id);
+    let text = doc.text().slice(..);
+
+    Box::new(move |line: usize, _selected: bool, first_visual_line: bool, out: &mut String| {
+        if !first_visual_line {
+            return None;
+        }
+
+        let Some(fold_container) = fold_container else {
+            write!(out, " ").unwrap();
+            return Some(style);
+        };
+
+        // `StartFoldPoint::header` is a char index; map to the visible header line.
+        let start_idxs: Vec<_> = fold_container
+            .start_points()
+            .iter()
+            .enumerate()
+            .filter(|(_, sfp)| text.char_to_line(sfp.header) == line)
+            .map(|(idx, _)| idx)
+            .collect();
+        let Some(start_idx) = start_idxs
+            .into_iter()
+            .max_by_key(|&idx| fold_container.depth(idx))
+        else {
+            write!(out, " ").unwrap();
+            return Some(style);
+        };
+
+        let closed = fold_container.start_points()[start_idx].closed;
+        let glyph = if closed {
+            '▸' // U+25B8 BLACK RIGHT-POINTING SMALL TRIANGLE
+        } else {
+            '▾' // U+25BE BLACK DOWN-POINTING SMALL TRIANGLE
+        };
+        write!(out, "{glyph}").unwrap();
+        Some(style)
+    })
 }
 
 pub fn breakpoints<'doc>(

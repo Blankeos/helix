@@ -33,7 +33,7 @@ use helix_core::{
     history::UndoKind,
     increment,
     indent::{self, IndentStyle},
-    line_ending::{get_line_ending_of_str, line_end_char_index, rope_is_line_ending},
+    line_ending::{get_line_ending_of_str, line_end_char_index},
     match_brackets,
     movement::{self, move_vertically_visual, Direction},
     object, pos_at_coords,
@@ -42,7 +42,7 @@ use helix_core::{
     selection, surround,
     syntax::config::{BlockCommentToken, LanguageServerFeature},
     text_annotations::{Overlay, TextAnnotations},
-    text_folding::{self, RopeSliceFoldExt},
+    text_folding::RopeSliceFoldExt,
     textobject,
     unicode::width::UnicodeWidthChar,
     visual_offset_from_block, Deletion, LineEnding, Position, Range, Rope, RopeReader, RopeSlice,
@@ -620,9 +620,22 @@ impl MappableCommand {
         goto_prev_tabstop, "Goto next snippet placeholder",
         rotate_selections_first, "Make the first selection your primary one",
         rotate_selections_last, "Make the last selection your primary one",
-        fold, "Fold text objects",
-        unfold, "Unfold text objects",
-        toggle_fold, "Toggle fold for the text object at the primary cursor",
+        fold, "Close the innermost fold at the cursor",
+        unfold, "Open the innermost fold at the cursor",
+        toggle_fold, "Toggle the innermost fold at the cursor",
+        close_fold, "Close the innermost fold at the cursor",
+        open_fold, "Open the innermost fold at the cursor",
+        unfold_all, "Open all folds",
+        fold_level, "Close folds shallower than count (default 1)",
+        fold_level_1, "Close folds at depth 0",
+        fold_level_2, "Close folds at depth < 2",
+        fold_level_3, "Close folds at depth < 3",
+        fold_level_4, "Close folds at depth < 4",
+        fold_level_5, "Close folds at depth < 5",
+        fold_level_6, "Close folds at depth < 6",
+        fold_level_7, "Close folds at depth < 7",
+        fold_level_8, "Close folds at depth < 8",
+        fold_level_9, "Close folds at depth < 9",
     );
 }
 
@@ -7388,128 +7401,113 @@ fn lsp_or_syntax_workspace_symbol_picker(cx: &mut Context) {
     }
 }
 
-fn fold(cx: &mut Context) {
-    let command: MappableCommand = ":fold --all".parse().unwrap();
-    command.execute(cx);
-}
-
-fn unfold(cx: &mut Context) {
-    let command: MappableCommand = ":unfold --all".parse().unwrap();
-    command.execute(cx);
-}
-
-fn toggle_fold(cx: &mut Context) {
-    use graphemes::ensure_grapheme_boundary_prev;
-    use text_folding::{Fold, FoldObject};
-
-    let (view, doc) = current!(cx.editor);
+fn innermost_fold_start_at_cursor(cx: &mut Context) -> Option<usize> {
+    let (view, doc) = current_ref!(cx.editor);
     let text = doc.text().slice(..);
     let cursor = doc.selection(view.id).primary().cursor(text);
-    let loader: &helix_core::syntax::Loader = &cx.editor.syn_loader.load();
+    doc.fold_container(view.id)?
+        .innermost_containing(cursor)
+}
 
-    let Some(syntax) = doc.syntax() else {
-        cx.editor
-            .set_error("Syntax is unavailable in the current buffer.");
+fn set_innermost_fold_closed(cx: &mut Context, closed: bool) {
+    let Some(start_idx) = innermost_fold_start_at_cursor(cx) else {
+        cx.editor.set_status("no fold at cursor");
         return;
     };
 
-    let Some(textobject_query) = loader.textobject_query(syntax.root_language()) else {
-        cx.editor.set_error("Failed to compile text object query.");
-        return;
-    };
-
-    let textobjects = &["class.around", "function.around", "comment.around"];
-    let root_node = syntax.tree().root_node();
-
-    // search for a textobject at the cursor
-    let Some((capture_name, node_range)) = textobject_query
-        .capture_nodes_all(textobjects, &root_node, text)
-        .map(|(cap, node)| (cap.name(textobject_query.query()), node.byte_range()))
-        .filter(|(_, range)| range.contains(&text.char_to_byte(cursor)))
-        .min_by_key(|(_, range)| range.len())
-        .map(|(cap, range)| {
-            (cap, {
-                let start = text.byte_to_char(range.start);
-                let end = ensure_grapheme_boundary_prev(text, text.byte_to_char(range.end - 1));
-                start..=end
-            })
-        })
-    else {
-        cx.editor
-            .set_status("There is no text object at the cursor.");
-        return;
-    };
-
-    let object = {
-        let textobject = match capture_name {
-            "class.around" => "class",
-            "function.around" => "function",
-            "comment.around" => "comment",
-            other => unreachable!("Unexpected textobject {other}"),
-        };
-        FoldObject::TextObject(textobject)
-    };
-
-    let fold = doc.fold_container(view.id).and_then(|container| {
-        container.find(&object, &node_range, |fold| fold.header()..=fold.end.target)
+    let (view, doc) = current!(cx.editor);
+    let view_id = view.id;
+    doc.with_fold_container_mut(view_id, |container| {
+        container.set_closed(start_idx, closed);
     });
-    if let Some(fold) = fold {
-        doc.remove_folds(view, vec![fold.start_idx()]);
+    doc.sync_cursor_after_fold_change(view);
+}
+
+/// Close the innermost fold containing the cursor (`zC` / `zf`).
+fn fold(cx: &mut Context) {
+    close_fold(cx);
+}
+
+/// Open the innermost fold containing the cursor (`zo` / `zF`).
+fn unfold(cx: &mut Context) {
+    open_fold(cx);
+}
+
+/// Toggle the closed state of the innermost fold at the cursor (`za`).
+fn toggle_fold(cx: &mut Context) {
+    let Some(start_idx) = innermost_fold_start_at_cursor(cx) else {
+        cx.editor.set_status("no fold at cursor");
+        return;
+    };
+
+    let (view, doc) = current!(cx.editor);
+    let view_id = view.id;
+    let toggled = doc.with_fold_container_mut(view_id, |container| {
+        container.toggle_closed(start_idx)
+    });
+    if !toggled {
+        cx.editor.set_status("no fold at cursor");
         return;
     }
+    doc.sync_cursor_after_fold_change(view);
+}
 
-    let header = *node_range.start();
-    let target = {
-        match capture_name {
-            "class.around" | "function.around" => {
-                let capture = match capture_name {
-                    "class.around" => "class.inside",
-                    "function.around" => "function.inside",
-                    _ => unreachable!(),
-                };
-                let byte_range = {
-                    let start = text.char_to_byte(*node_range.start());
-                    let end = text.char_to_byte(next_grapheme_boundary(text, *node_range.end()));
-                    start..end
-                };
-                let node = syntax
-                    .descendant_for_byte_range(byte_range.start as u32, byte_range.end as u32)
-                    .expect("The range must belong to the captured node.");
-                let Some(target) = || -> Option<_> {
-                    textobject_query
-                        .capture_nodes(capture, &node, text)?
-                        .next()
-                        .map(|cap_node| {
-                            let start = text.byte_to_char(cap_node.start_byte());
-                            let end = ensure_grapheme_boundary_prev(
-                                text,
-                                text.byte_to_char(cap_node.end_byte() - 1),
-                            );
-                            start..=end
-                        })
-                }() else {
-                    return;
-                };
-                target
-            }
-            "comment.around" => {
-                let start_line = text.char_to_line(*node_range.start());
-                let end_line = text.char_to_line(*node_range.end());
-                if start_line >= end_line {
-                    cx.editor.set_status("One-line comment does not fold.");
-                    return;
-                }
-                let start = text.line_to_char(start_line + 1)
-                    + text
-                        .line(start_line + 1)
-                        .first_non_whitespace_char()
-                        .unwrap_or(0);
-                start..=*node_range.end()
-            }
-            other => unreachable!("Unexpected textobject {other}"),
-        }
-    };
+fn close_fold(cx: &mut Context) {
+    set_innermost_fold_closed(cx, true);
+}
 
-    let new_fold = Fold::new_points(text, object, header, &target);
-    doc.add_folds(view, vec![new_fold]);
+fn open_fold(cx: &mut Context) {
+    set_innermost_fold_closed(cx, false);
+}
+
+fn unfold_all(cx: &mut Context) {
+    let (view, doc) = current!(cx.editor);
+    let view_id = view.id;
+    doc.with_fold_container_mut(view_id, |container| {
+        container.unfold_all();
+    });
+    doc.sync_cursor_after_fold_change(view);
+}
+
+fn fold_to_level_impl(cx: &mut Context, level: usize) {
+    let (view, doc) = current!(cx.editor);
+    let view_id = view.id;
+    doc.with_fold_container_mut(view_id, |container| {
+        container.fold_to_level(level);
+    });
+    doc.sync_cursor_after_fold_change(view);
+}
+
+/// Close folds shallower than `cx.count` (default 1). Useful as `:fold-level`.
+fn fold_level(cx: &mut Context) {
+    let level = cx.count.map(|c| c.get()).unwrap_or(1);
+    fold_to_level_impl(cx, level);
+}
+
+fn fold_level_1(cx: &mut Context) {
+    fold_to_level_impl(cx, 1);
+}
+fn fold_level_2(cx: &mut Context) {
+    fold_to_level_impl(cx, 2);
+}
+fn fold_level_3(cx: &mut Context) {
+    fold_to_level_impl(cx, 3);
+}
+fn fold_level_4(cx: &mut Context) {
+    fold_to_level_impl(cx, 4);
+}
+fn fold_level_5(cx: &mut Context) {
+    fold_to_level_impl(cx, 5);
+}
+fn fold_level_6(cx: &mut Context) {
+    fold_to_level_impl(cx, 6);
+}
+fn fold_level_7(cx: &mut Context) {
+    fold_to_level_impl(cx, 7);
+}
+fn fold_level_8(cx: &mut Context) {
+    fold_to_level_impl(cx, 8);
+}
+fn fold_level_9(cx: &mut Context) {
+    fold_to_level_impl(cx, 9);
 }

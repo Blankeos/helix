@@ -140,6 +140,9 @@ pub struct StartFoldPoint {
     link: usize,
     /// An index of `StartFoldPoint` relating to the super fold.
     super_link: Option<usize>,
+    /// When false the region exists (gutter) but does not hide lines.
+    /// When true the fold body is collapsed.
+    pub closed: bool,
 }
 
 impl StartFoldPoint {
@@ -152,7 +155,21 @@ impl StartFoldPoint {
         self.super_link.is_none()
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
     fn from(text: RopeSlice, object: FoldObject, header: usize, target: usize) -> Self {
+        Self::from_closed(text, object, header, target, true)
+    }
+
+    fn from_closed(
+        text: RopeSlice,
+        object: FoldObject,
+        header: usize,
+        target: usize,
+        closed: bool,
+    ) -> Self {
         let mut result = Self {
             object,
             header,
@@ -162,6 +179,7 @@ impl StartFoldPoint {
             line: 0,
             link: 0,
             super_link: None,
+            closed,
         };
         result.set_block(text, result.block_line(text));
         result
@@ -252,15 +270,26 @@ pub struct Fold<'a> {
 }
 
 impl<'a> Fold<'a> {
-    /// Creates a pair of fold points.
+    /// Creates a pair of fold points (closed by default — selection folds collapse immediately).
     pub fn new_points(
         text: RopeSlice,
         object: FoldObject,
         header: usize,
         target: &ops::RangeInclusive<usize>,
     ) -> (StartFoldPoint, EndFoldPoint) {
+        Self::new_points_closed(text, object, header, target, true)
+    }
+
+    /// Creates a pair of fold points with explicit open/closed state.
+    pub fn new_points_closed(
+        text: RopeSlice,
+        object: FoldObject,
+        header: usize,
+        target: &ops::RangeInclusive<usize>,
+        closed: bool,
+    ) -> (StartFoldPoint, EndFoldPoint) {
         (
-            StartFoldPoint::from(text, object, header, *target.start()),
+            StartFoldPoint::from_closed(text, object, header, *target.start(), closed),
             EndFoldPoint::from(text, *target.end()),
         )
     }
@@ -275,6 +304,10 @@ impl<'a> Fold<'a> {
 
     pub fn header(self) -> usize {
         self.start.header
+    }
+
+    pub fn is_closed(self) -> bool {
+        self.start.closed
     }
 
     pub fn is_superest(self) -> bool {
@@ -352,6 +385,7 @@ impl FoldContainer {
         }
 
         self.sort_start_points();
+        self.dedupe_identical_folds();
 
         let deletables = self.normalize(text);
         self.delete(deletables);
@@ -558,6 +592,199 @@ impl FoldContainer {
     pub fn start_points(&self) -> &[StartFoldPoint] {
         &self.start_points
     }
+
+    pub fn end_points(&self) -> &[EndFoldPoint] {
+        &self.end_points
+    }
+
+    /// Nesting depth of the fold at `start_idx` (0 = outermost).
+    pub fn depth(&self, start_idx: usize) -> usize {
+        let mut depth = 0;
+        let mut idx = start_idx;
+        while let Some(super_idx) = self.start_points.get(idx).and_then(|s| s.super_link) {
+            depth += 1;
+            idx = super_idx;
+        }
+        depth
+    }
+
+    pub fn set_closed(&mut self, start_idx: usize, closed: bool) {
+        if let Some(sfp) = self.start_points.get_mut(start_idx) {
+            sfp.closed = closed;
+        }
+    }
+
+    pub fn toggle_closed(&mut self, start_idx: usize) -> bool {
+        if let Some(sfp) = self.start_points.get_mut(start_idx) {
+            sfp.closed = !sfp.closed;
+            return sfp.closed;
+        }
+        false
+    }
+
+    /// Close folds with nesting depth `< level`. Level 0 opens all.
+    /// `z1` → level 1 closes outermost (depth 0) only.
+    pub fn fold_to_level(&mut self, level: usize) {
+        if level == 0 {
+            self.unfold_all();
+            return;
+        }
+        for i in 0..self.start_points.len() {
+            let d = self.depth(i);
+            self.start_points[i].closed = d < level;
+        }
+    }
+
+    pub fn unfold_all(&mut self) {
+        for sfp in &mut self.start_points {
+            sfp.closed = false;
+        }
+    }
+
+    /// Innermost fold whose target range contains `char_idx`.
+    pub fn innermost_containing(&self, char_idx: usize) -> Option<usize> {
+        self.fold_containing(char_idx, |fold| fold.start.target..=fold.end.target)
+            .map(|fold| fold.start_idx())
+    }
+
+    /// Start-point indices whose header/start line equals `line`.
+    pub fn folds_starting_on_line(&self, line: usize) -> Vec<usize> {
+        self.start_points
+            .iter()
+            .enumerate()
+            .filter(|(_, sfp)| sfp.line == line)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Replace regions from a fresh folds.scm/indent scan, preserving closed
+    /// state by best overlapping range match.
+    pub fn recompute(
+        &mut self,
+        text: RopeSlice,
+        new_regions: Vec<(FoldObject, usize, ops::RangeInclusive<usize>)>,
+    ) {
+        let old_closed: Vec<(FoldObject, usize, usize)> = self
+            .start_points
+            .iter()
+            .filter(|s| s.closed)
+            .map(|s| {
+                let end = self.end_points[s.link].target;
+                (s.object.clone(), s.target, end)
+            })
+            .collect();
+
+        let mut points = Vec::with_capacity(new_regions.len());
+        for (object, header, target) in new_regions {
+            // Eager regions start open.
+            points.push(Fold::new_points_closed(
+                text, object, header, &target, false,
+            ));
+        }
+
+        *self = Self::from(text, points);
+
+        // Restore closed flags by best overlap.
+        for (object, old_start, old_end) in old_closed {
+            let mut best: Option<(usize, usize)> = None; // (idx, score)
+            for (i, sfp) in self.start_points.iter().enumerate() {
+                let end = self.end_points[sfp.link].target;
+                let overlap_start = old_start.max(sfp.target);
+                let overlap_end = old_end.min(end);
+                if overlap_start > overlap_end {
+                    continue;
+                }
+                let mut score = overlap_end - overlap_start + 1;
+                if sfp.object == object {
+                    score = score.saturating_mul(2);
+                }
+                if best.map(|(_, s)| score > s).unwrap_or(true) {
+                    best = Some((i, score));
+                }
+            }
+            if let Some((idx, _)) = best {
+                self.start_points[idx].closed = true;
+            }
+        }
+    }
+
+    /// Indent-based fallback fold regions (header = line start, target = indented block).
+    pub fn indent_regions(text: RopeSlice, tab_width: usize) -> Vec<(FoldObject, usize, ops::RangeInclusive<usize>)> {
+        use crate::chars::char_is_line_ending;
+
+        let mut regions = Vec::new();
+        let line_count = text.len_lines();
+        if line_count < 2 {
+            return regions;
+        }
+
+        let indent_of = |line: usize| -> Option<usize> {
+            let slice = text.line(line);
+            if slice.len_chars() == 0
+                || slice.chars().all(|c| c.is_whitespace() || char_is_line_ending(c))
+            {
+                return None; // blank — ignore for indent comparison
+            }
+            let mut cols = 0usize;
+            for ch in slice.chars() {
+                match ch {
+                    ' ' => cols += 1,
+                    '\t' => cols += tab_width,
+                    c if char_is_line_ending(c) => break,
+                    _ => break,
+                }
+            }
+            Some(cols)
+        };
+
+        for start_line in 0..line_count.saturating_sub(1) {
+            let Some(start_indent) = indent_of(start_line) else {
+                continue;
+            };
+            let Some(next_indent) = indent_of(start_line + 1) else {
+                continue;
+            };
+            if next_indent <= start_indent {
+                continue;
+            }
+            // Find end of indented block.
+            let mut end_line = start_line + 1;
+            for line in (start_line + 2)..line_count {
+                match indent_of(line) {
+                    Some(ind) if ind > start_indent => end_line = line,
+                    Some(_) => break,
+                    None => end_line = line, // blank inside block
+                }
+            }
+            if end_line <= start_line {
+                continue;
+            }
+            // Must span ≥ 2 visual content lines.
+            let header = text.line_to_char(start_line);
+            let target_start = text.line_to_char(start_line + 1);
+            let target_end = {
+                let line = text.line(end_line);
+                let line_start = text.line_to_char(end_line);
+                let mut end = line_start + line.len_chars();
+                // Exclude trailing line ending.
+                while end > line_start {
+                    let ch = text.char(end - 1);
+                    if char_is_line_ending(ch) {
+                        end -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                end.saturating_sub(1).max(target_start)
+            };
+            regions.push((
+                FoldObject::Selection,
+                header,
+                target_start..=target_end,
+            ));
+        }
+        regions
+    }
 }
 
 impl FoldContainer {
@@ -565,11 +792,12 @@ impl FoldContainer {
         self.start_points.sort_by(|sfp1, sfp2| {
             let efp1 = &self.end_points[sfp1.link];
             let efp2 = &self.end_points[sfp2.link];
+            // Identical folds (same target/object) can appear after :fold --all;
+            // treat them as Equal instead of panicking.
             sfp1.target
                 .cmp(&sfp2.target)
                 .then(efp1.target.cmp(&efp2.target).reverse())
                 .then(sfp1.object.cmp(&sfp2.object))
-                .then_with(|| unreachable!("Unexpected doubles."))
         });
 
         for (i, sfp) in self.start_points.iter().enumerate() {
@@ -582,12 +810,48 @@ impl FoldContainer {
             efp1.target
                 .cmp(&efp2.target)
                 .then(efp1.link.cmp(&efp2.link).reverse())
-                .then_with(|| unreachable!("Unexpected doubles."))
         });
 
         for (i, efp) in self.end_points.iter().enumerate() {
             self.start_points[efp.link].link = i;
         }
+    }
+
+    /// Drop folds that share the same (object, start target, end target).
+    fn dedupe_identical_folds(&mut self) {
+        if self.start_points.len() < 2 {
+            return;
+        }
+
+        let mut keep = Vec::with_capacity(self.start_points.len());
+        keep.push(0);
+        for i in 1..self.start_points.len() {
+            let prev = &self.start_points[*keep.last().unwrap()];
+            let curr = &self.start_points[i];
+            let prev_end = self.end_points[prev.link].target;
+            let curr_end = self.end_points[curr.link].target;
+            if prev.target == curr.target && prev_end == curr_end && prev.object == curr.object {
+                continue;
+            }
+            keep.push(i);
+        }
+
+        if keep.len() == self.start_points.len() {
+            return;
+        }
+
+        let mut new_starts = Vec::with_capacity(keep.len());
+        let mut new_ends = Vec::with_capacity(keep.len());
+        for (new_i, &old_i) in keep.iter().enumerate() {
+            let mut sfp = self.start_points[old_i].clone();
+            let mut efp = self.end_points[sfp.link].clone();
+            sfp.link = new_i;
+            efp.link = new_i;
+            new_starts.push(sfp);
+            new_ends.push(efp);
+        }
+        self.start_points = new_starts;
+        self.end_points = new_ends;
     }
 
     /// Normalizes folds and returns start indices of folds to remove.
@@ -759,96 +1023,128 @@ impl<'a> FoldAnnotations<'a> {
             return;
         };
 
-        let new_index = container
+        // Advance past open folds — only closed superest folds hide content.
+        let mut new_index = container
             .start_points
             .partition_point(|sfp| get_idx(sfp.fold(container)) < idx);
 
-        // verify that the fold at the new index is superest
-        if let Some(fold) = container
-            .start_points
-            .get(new_index)
-            .map(|sfp| sfp.fold(container))
-            .filter(|fold| !fold.is_superest())
-        {
-            let msg = format!(
-                "Unexpected nested fold.\n\
-                idx = {idx}\n\
-                fold = {fold:#?}"
-            );
-            if cfg!(debug_assertions) {
-                panic!("{msg}");
-            } else {
-                log::error!("{msg}");
+        while let Some(sfp) = container.start_points.get(new_index) {
+            let fold = sfp.fold(container);
+            if fold.is_superest() && fold.is_closed() && get_idx(fold) >= idx {
+                break;
             }
+            // Skip open / nested folds that don't hide.
+            if get_idx(fold) < idx || !fold.is_closed() || !fold.is_superest() {
+                new_index = fold.end_idx() + 1;
+                continue;
+            }
+            break;
         }
 
         self.current_index.set(new_index as isize);
     }
 
-    /// Returns the next fold if `idx` is equal to `get_idx(fold)`.
+    /// Returns the next *closed* superest fold if `idx` is equal to `get_idx(fold)`.
     pub fn consume_next(
         &self,
         idx: usize,
         mut get_idx: impl FnMut(Fold) -> usize,
     ) -> Option<Fold<'a>> {
         let container = self.container()?;
-        let current_index: usize = self.current_index.get().try_into().ok()?;
-        let fold = container
-            .start_points
-            .get(current_index)
-            .map(|sfp| sfp.fold(container))?;
+        let mut current_index: usize = self.current_index.get().try_into().ok()?;
 
-        let fold_idx = get_idx(fold);
+        // Skip open folds until we find a closed one at idx (or past it).
+        loop {
+            let fold = container
+                .start_points
+                .get(current_index)
+                .map(|sfp| sfp.fold(container))?;
 
-        if fold_idx < idx {
-            let msg = format!(
-                "Unexpected fold.\n\
-                idx = {idx}\n\
-                fold index = {fold_idx}\n\
-                fold = {fold:#?}"
-            );
-            if cfg!(debug_assertions) {
-                panic!("{msg}");
-            } else {
-                log::error!("{msg}");
+            let fold_idx = get_idx(fold);
+
+            if fold_idx > idx {
+                self.current_index.set(current_index as isize);
+                return None;
             }
-        }
 
-        (fold_idx == idx).then(|| {
+            if !fold.is_closed() || !fold.is_superest() {
+                current_index = fold.end_idx() + 1;
+                self.current_index.set(current_index as isize);
+                continue;
+            }
+
+            if fold_idx < idx {
+                let msg = format!(
+                    "Unexpected fold.\n\
+                    idx = {idx}\n\
+                    fold index = {fold_idx}\n\
+                    fold = {fold:#?}"
+                );
+                if cfg!(debug_assertions) {
+                    panic!("{msg}");
+                } else {
+                    log::error!("{msg}");
+                }
+                current_index = fold.end_idx() + 1;
+                self.current_index.set(current_index as isize);
+                continue;
+            }
+
+            // fold_idx == idx && closed && superest
             self.current_index.set(fold.end_idx() as isize + 1);
-            fold
-        })
+            return Some(fold);
+        }
     }
 
-    /// Returns the previous fold if `idx` is equal to `get_idx(fold)`.
+    /// Returns the previous *closed* fold if `idx` is equal to `get_idx(fold)`.
     pub fn consume_prev(&self, idx: usize, mut get_idx: impl FnMut(Fold) -> usize) -> Option<Fold> {
         let container = self.container()?;
-        let current_index: usize = (self.current_index.get() - 1).try_into().ok()?;
-        let fold = container
-            .end_points
-            .get(current_index)
-            .map(|efp| efp.fold(container))?;
+        let mut current_index: isize = self.current_index.get() - 1;
 
-        let fold_idx = get_idx(fold);
+        loop {
+            let Ok(ci) = usize::try_from(current_index) else {
+                self.current_index.set(current_index + 1);
+                return None;
+            };
+            let fold = match container.end_points.get(ci).map(|efp| efp.fold(container)) {
+                Some(f) => f,
+                None => {
+                    self.current_index.set(current_index + 1);
+                    return None;
+                }
+            };
 
-        if fold_idx > idx {
-            let msg = format!(
-                "Unexpected fold.\n\
-                idx = {idx}\n\
-                fold idx = {fold_idx}\n\
-                fold = {fold:#?}"
-            );
-            if cfg!(debug_assertions) {
-                panic!("{msg}");
-            } else {
-                log::error!("{msg}");
+            let fold_idx = get_idx(fold);
+
+            if fold_idx < idx {
+                self.current_index.set(current_index + 1);
+                return None;
             }
-        }
 
-        (fold_idx == idx).then(|| {
+            if !fold.is_closed() || !fold.is_superest() {
+                current_index = fold.start_idx() as isize - 1;
+                continue;
+            }
+
+            if fold_idx > idx {
+                let msg = format!(
+                    "Unexpected fold.\n\
+                    idx = {idx}\n\
+                    fold idx = {fold_idx}\n\
+                    fold = {fold:#?}"
+                );
+                if cfg!(debug_assertions) {
+                    panic!("{msg}");
+                } else {
+                    log::error!("{msg}");
+                }
+                current_index = fold.start_idx() as isize - 1;
+                continue;
+            }
+
             self.current_index.set(fold.start_idx() as isize);
-            fold
-        })
+            return Some(fold);
+        }
     }
 
     pub fn superest_fold_containing(
@@ -872,7 +1168,7 @@ impl<'a> FoldAnnotations<'a> {
             .start_points_in_range(line_range, |sfp| sfp.line)
             .iter()
             .map(|sfp| sfp.fold(container))
-            .filter(|fold| fold.is_superest())
+            .filter(|fold| fold.is_superest() && fold.is_closed())
             .map(|fold| fold.end.line - fold.start.line + 1)
             .sum()
     }

@@ -1,9 +1,9 @@
 //! top-level comment
 
-mod format_is_needed {
+mod format_is_needed {...}
 
     /// `Bazz` doc comment
-    pub struct Bazz {
+    pub struct Bazz {...}
     } // interfering comment
 
                 pub struct Fizz<T, U, V>
@@ -17,7 +17,7 @@ U: Copy,
 /* block comment
 
 /// `TraitA` doc comment
-trait TraitA {
+trait TraitA {...}
 
 impl<T, U, V> TraitA for format_is_needed::Fizz<T, U, V>
 where

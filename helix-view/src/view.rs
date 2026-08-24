@@ -534,6 +534,15 @@ impl View {
             text_annotations.add_folds(fold_container);
         }
 
+        if let Some(placeholders) = doc.fold_placeholders(self.id) {
+            let style = theme.and_then(|t| {
+                t.find_highlight("ui.virtual.fold-placeholder")
+                    .or_else(|| t.find_highlight("ui.virtual.fold-decoration"))
+                    .or_else(|| t.find_highlight("ui.virtual.inlay-hint"))
+            });
+            text_annotations.add_inline_annotations(placeholders, style);
+        }
+
         text_annotations
     }
 

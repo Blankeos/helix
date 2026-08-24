@@ -3458,6 +3458,42 @@ fn unfold_textobjects(
     Ok(())
 }
 
+fn fold_level(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+
+    let level = match args.first() {
+        Some(arg) => arg
+            .parse::<usize>()
+            .context("fold level must be a non-negative integer")?,
+        None => 1,
+    };
+
+    let (view, doc) = current!(cx.editor);
+    let view_id = view.id;
+    doc.with_fold_container_mut(view_id, |container| {
+        container.fold_to_level(level);
+    });
+    doc.sync_cursor_after_fold_change(view);
+    Ok(())
+}
+
+fn unfold_all(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    ensure!(args.is_empty(), ":unfold-all takes no arguments");
+
+    let (view, doc) = current!(cx.editor);
+    let view_id = view.id;
+    doc.with_fold_container_mut(view_id, |container| {
+        container.unfold_all();
+    });
+    doc.sync_cursor_after_fold_change(view);
+    Ok(())
+}
+
 fn noop(_cx: &mut compositor::Context, _args: Args, _event: PromptEvent) -> anyhow::Result<()> {
     Ok(())
 }
@@ -4616,6 +4652,28 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
                     ..Flag::DEFAULT
                 },
             ],
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "fold-level",
+        aliases: &[],
+        doc: "Close folds shallower than the given depth (default 1).",
+        fun: fold_level,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(1)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "unfold-all",
+        aliases: &[],
+        doc: "Open all folds in the current view.",
+        fun: unfold_all,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
             ..Signature::DEFAULT
         },
     },

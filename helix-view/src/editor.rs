@@ -101,6 +101,8 @@ impl Default for GutterConfig {
             layout: vec![
                 GutterType::Diagnostics,
                 GutterType::Spacer,
+                GutterType::Folds,
+                GutterType::Spacer,
                 GutterType::LineNumbers,
                 GutterType::Spacer,
                 GutterType::Diff,
@@ -903,6 +905,8 @@ impl std::str::FromStr for LineNumber {
 pub enum GutterType {
     /// Show diagnostics and other features like breakpoints
     Diagnostics,
+    /// Show fold markers (`▾` open / `▸` closed) for lines that start a fold
+    Folds,
     /// Show line numbers
     LineNumbers,
     /// Show one blank space
@@ -919,12 +923,13 @@ impl std::str::FromStr for GutterType {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "diagnostics" => Ok(Self::Diagnostics),
+            "folds" => Ok(Self::Folds),
             "spacer" => Ok(Self::Spacer),
             "line-numbers" => Ok(Self::LineNumbers),
             "diff" => Ok(Self::Diff),
             "code-action-hint" => Ok(Self::CodeActionHint),
             _ => anyhow::bail!(
-                "Gutter type can only be `diagnostics`, `spacer`, `line-numbers` or `diff`."
+                "Gutter type can only be `diagnostics`, `folds`, `spacer`, `line-numbers`, `diff` or `code-action-hint`."
             ),
         }
     }

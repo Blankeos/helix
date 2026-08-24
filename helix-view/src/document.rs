@@ -12,7 +12,7 @@ use helix_core::encoding::Encoding;
 use helix_core::snippets::{ActiveSnippet, SnippetRenderCtx};
 use helix_core::syntax::config::LanguageServerFeature;
 use helix_core::text_annotations::{InlineAnnotation, Overlay};
-use helix_core::text_folding::{EndFoldPoint, FoldContainer, StartFoldPoint};
+use helix_core::text_folding::{EndFoldPoint, Fold, FoldContainer, StartFoldPoint};
 use helix_event::TaskController;
 use helix_lsp::util::lsp_pos_to_pos;
 use helix_stdx::faccess::{copy_metadata, readonly};
@@ -34,6 +34,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Weak};
 use std::time::SystemTime;
 
+use helix_core::line_ending::line_end_char_index;
 use helix_core::{
     editor_config::EditorConfig,
     encoding,
@@ -41,7 +42,7 @@ use helix_core::{
     indent::{auto_detect_indent_style, IndentStyle},
     line_ending::auto_detect_line_ending,
     syntax::{self, config::LanguageConfiguration},
-    ChangeSet, Diagnostic, LineEnding, Range, Rope, RopeBuilder, Selection, Syntax, Transaction,
+    ChangeSet, Diagnostic, LineEnding, Range, Rope, RopeBuilder, RopeSlice, Selection, Syntax, Transaction,
 };
 
 use crate::{
@@ -157,6 +158,8 @@ pub struct Document {
     /// LSP code action hints for each view.
     pub(crate) code_action_hints: HashSet<ViewId>,
     fold_container: HashMap<ViewId, FoldContainer>,
+    /// Inline placeholders shown at the end of closed fold header lines (`{...}`, `[...]`, …).
+    fold_placeholders: HashMap<ViewId, Vec<InlineAnnotation>>,
     /// Set to `true` when the document is updated, reset to `false` on the next inlay hints
     /// update from the LSP
     pub inlay_hints_oudated: bool,
@@ -352,6 +355,7 @@ impl fmt::Debug for Document {
             .field("diagnostics", &self.diagnostics)
             // .field("language_server", &self.language_server)
             .field("fold_container", &self.fold_container)
+            .field("fold_placeholders", &self.fold_placeholders)
             .finish()
     }
 }
@@ -745,6 +749,7 @@ impl Document {
             selections: HashMap::default(),
             inlay_hints: HashMap::default(),
             fold_container: HashMap::default(),
+            fold_placeholders: HashMap::default(),
             inlay_hints_oudated: false,
             view_data: Default::default(),
             indent_style: DEFAULT_INDENT,
@@ -1379,6 +1384,8 @@ impl Document {
                 })
                 .ok()
         });
+        // Eager folds depend on the syntax tree / folds.scm for this language.
+        self.recompute_folds_all_views(loader);
     }
 
     /// Set the programming language for the file if you know the language but don't have the
@@ -1437,11 +1444,18 @@ impl Document {
     /// Initializes a new selection and view_data for the given view
     /// if it does not already have them.
     pub fn ensure_view_init(&mut self, view_id: ViewId) {
-        if !self.selections.contains_key(&view_id) {
+        let is_new = !self.selections.contains_key(&view_id);
+        if is_new {
             self.reset_selection(view_id);
         }
 
         self.view_data_mut(view_id);
+
+        // Compute eager folds the first time a view is associated with this doc.
+        if is_new || !self.fold_container.contains_key(&view_id) {
+            let loader = self.syn_loader.load_full();
+            self.recompute_folds(view_id, &loader);
+        }
     }
 
     /// Mark document as recent used for MRU sorting
@@ -1455,6 +1469,7 @@ impl Document {
         self.view_data.remove(&view_id);
         self.inlay_hints.remove(&view_id);
         self.jump_labels.remove(&view_id);
+        self.fold_placeholders.remove(&view_id);
         self.document_highlights.remove(&view_id);
         self.document_highlight_controllers.remove(&view_id);
         self.code_action_hints.remove(&view_id);
@@ -1508,6 +1523,11 @@ impl Document {
             *selection = ensured_selection;
         }
 
+        let fold_view_ids: Vec<_> = self.fold_container.keys().copied().collect();
+        for view_id in fold_view_ids {
+            self.rebuild_fold_placeholders(view_id);
+        }
+
         for view_data in self.view_data.values_mut() {
             view_data.view_position.anchor = transaction
                 .changes()
@@ -1541,6 +1561,12 @@ impl Document {
                 log::error!("TS parser failed, disabling TS for the current buffer: {err}");
                 self.syntax = None;
             }
+        }
+        // Recompute eager folds for all views after text/syntax changes
+        // (indent fallback still applies when syntax is unavailable).
+        {
+            let loader = self.syn_loader.load_full();
+            self.recompute_folds_all_views(&loader);
         }
 
         // TODO: all of that should likely just be hooks
@@ -2509,6 +2535,88 @@ impl Document {
 
     pub fn insert_fold_container(&mut self, view_id: ViewId, container: FoldContainer) {
         self.fold_container.insert(view_id, container);
+        self.rebuild_fold_placeholders(view_id);
+    }
+
+    /// Inline placeholders for closed folds in this view (`{...}`, `[...]`, …).
+    pub fn fold_placeholders(&self, view_id: ViewId) -> Option<&[InlineAnnotation]> {
+        self.fold_placeholders.get(&view_id).map(Vec::as_slice)
+    }
+
+    /// Rebuild smart placeholders for closed folds on `view_id`.
+    pub fn rebuild_fold_placeholders(&mut self, view_id: ViewId) {
+        let annotations = {
+            let Some(container) = self.fold_container.get(&view_id) else {
+                self.fold_placeholders.remove(&view_id);
+                return;
+            };
+            if container.is_empty() {
+                self.fold_placeholders.remove(&view_id);
+                return;
+            }
+
+            let text = self.text.slice(..);
+            let mut annotations = Vec::new();
+
+            let closed_folds: Vec<_> = container
+                .start_points()
+                .iter()
+                .filter(|sfp| sfp.closed)
+                .map(|sfp| sfp.fold(container))
+                .collect();
+
+            for fold in &closed_folds {
+                // Only annotate outermost closed folds so nested closed bodies stay hidden.
+                let nested_in_closed = closed_folds.iter().any(|other| {
+                    other.start.char < fold.start.char && other.end.char >= fold.end.char
+                });
+                if nested_in_closed {
+                    continue;
+                }
+
+                let placeholder = fold_placeholder(text, *fold);
+                // Place at the end of the header line so Zed-like `fn main() {...}` appears.
+                let header_line = text.char_to_line(fold.start.header);
+                let char_idx = line_end_char_index(&text, header_line);
+                annotations.push(InlineAnnotation::new(char_idx, placeholder));
+            }
+
+            annotations.sort_by_key(|a| a.char_idx);
+            annotations
+        };
+
+        if annotations.is_empty() {
+            self.fold_placeholders.remove(&view_id);
+        } else {
+            self.fold_placeholders.insert(view_id, annotations);
+        }
+    }
+
+    /// Recompute eager fold regions for `view_id` from folds.scm (+ indent fallback).
+    pub fn recompute_folds(&mut self, view_id: ViewId, loader: &syntax::Loader) {
+        let regions = crate::fold::collect_fold_regions(self, loader);
+        // Clone so we can mutably borrow `fold_container` while holding a slice.
+        let text = self.text.clone();
+        self.fold_container
+            .entry(view_id)
+            .or_default()
+            .recompute(text.slice(..), regions);
+        self.rebuild_fold_placeholders(view_id);
+    }
+
+    /// Recompute eager fold regions for every view associated with this document.
+    pub fn recompute_folds_all_views(&mut self, loader: &syntax::Loader) {
+        let view_ids: Vec<_> = self.fold_container.keys().copied().collect();
+        // Also cover selections that may not yet have a fold container entry.
+        let mut ids: Vec<_> = self.selections.keys().copied().collect();
+        for id in view_ids {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        for view_id in ids {
+            self.recompute_folds(view_id, loader);
+        }
     }
 
     /// `None` when container is empty.
@@ -2516,6 +2624,30 @@ impl Document {
         self.fold_container
             .get(&view_id)
             .filter(|container| !container.is_empty())
+    }
+
+    pub fn with_fold_container_mut<T>(
+        &mut self,
+        view_id: ViewId,
+        f: impl FnOnce(&mut FoldContainer) -> T,
+    ) -> T {
+        let container = self.fold_container.entry(view_id).or_default();
+        let result = f(container);
+        self.rebuild_fold_placeholders(view_id);
+        result
+    }
+
+    /// After changing fold closed-state, move the primary cursor out of any
+    /// closed fold body and keep it in view.
+    pub fn sync_cursor_after_fold_change(&mut self, view: &View) {
+        let text = self.text.slice(..);
+        if let Some(container) = self.fold_container.get(&view.id) {
+            let range = self.selection(view.id).primary();
+            let range = container.throw_range_out_of_folds(text, range);
+            self.set_selection(view.id, Selection::single(range.anchor, range.head));
+        }
+        let scrolloff = self.config.load().scrolloff;
+        view.ensure_cursor_in_view(self, scrolloff);
     }
 
     fn add_folds_impl(
@@ -2536,6 +2668,7 @@ impl Document {
 
         let range = container.throw_range_out_of_folds(text, range);
         self.set_selection(view.id, Selection::single(range.anchor, range.head));
+        self.rebuild_fold_placeholders(view.id);
 
         let scrolloff = self.config.load().scrolloff;
         view.ensure_cursor_in_view(self, scrolloff);
@@ -2557,9 +2690,41 @@ impl Document {
             .expect("Container must be initialized");
 
         container.remove(text, start_indices);
+        self.rebuild_fold_placeholders(view.id);
 
         let scrolloff = self.config.load().scrolloff;
         view.ensure_cursor_in_view(self, scrolloff);
+    }
+}
+
+
+/// Smart placeholder for a closed fold, based on the opening delimiter near the header.
+fn fold_placeholder(text: RopeSlice, fold: Fold<'_>) -> Cow<'static, str> {
+    // Prefer the last non-whitespace character on the header line.
+    let header_line = text.char_to_line(fold.start.header);
+    let line_start = text.line_to_char(header_line);
+    let end = line_end_char_index(&text, header_line);
+
+    let mut opening = None;
+    let mut i = end;
+    while i > line_start {
+        i -= 1;
+        let ch = text.char(i);
+        if ch.is_whitespace() || helix_core::chars::char_is_line_ending(ch) {
+            continue;
+        }
+        opening = Some(ch);
+        break;
+    }
+
+    // Header lines usually already include the opening delimiter (`fn main() {`),
+    // so append only the ellipsis + closer to render as `{...}` / `[...]` / `(...)`.
+    match opening {
+        Some('[') => Cow::Borrowed("...]"),
+        Some('{') => Cow::Borrowed("...}"),
+        Some('(') => Cow::Borrowed("...)"),
+        Some('<') => Cow::Borrowed("...>"),
+        _ => Cow::Borrowed(" …"),
     }
 }
 

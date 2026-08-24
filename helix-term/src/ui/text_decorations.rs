@@ -193,45 +193,14 @@ impl<'a> FoldDecoration<'a> {
 impl<'a> Decoration for FoldDecoration<'a> {
     fn render_virt_lines(
         &mut self,
-        renderer: &mut TextRenderer,
-        pos: LinePos,
-        virt_off: Position,
+        _renderer: &mut TextRenderer,
+        _pos: LinePos,
+        _virt_off: Position,
     ) -> Position {
-        use helix_core::Tendril;
-        use std::fmt::Write;
-
-        let Some(fold) = self
-            .annotations
-            .consume_next(pos.doc_line, |fold| fold.start.line - 1)
-        else {
-            return Position::new(0, 0);
-        };
-
-        let draw_col = virt_off.col as u16 + 1;
-        let width = renderer.viewport.width;
-        let text = {
-            let mut text = Tendril::new();
-            let len_lines = fold.end.line - fold.start.line + 1;
-            text.write_fmt(format_args!(
-                "...+{len_lines} {object} {measure}",
-                object = fold.object(),
-                measure = if len_lines > 1 { "lines" } else { "line" },
-            ))
-            .unwrap();
-            text
-        };
-
-        renderer.set_string_truncated(
-            renderer.viewport.x + draw_col,
-            pos.visual_line,
-            &text,
-            width.saturating_sub(draw_col) as usize,
-            |_| self.style,
-            true,
-            false,
-        );
-
-        Position::new(1, 0)
+        // Closed-fold placeholders are shown inline via `Document::fold_placeholders`
+        // (`{...}` / `[...]` / …). Keep the decoration registered for API compatibility.
+        let _ = (&self.annotations, self.style);
+        Position::new(0, 0)
     }
 
     fn reset_pos(&mut self, pos: usize) -> usize {

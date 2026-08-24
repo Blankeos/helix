@@ -274,6 +274,18 @@ impl<'t> DocumentFormatter<'t> {
         col: usize,
         mut char_pos: usize,
     ) -> Option<GraphemeWithSource<'t>> {
+        // Emit inline annotations (e.g. fold placeholders) before skipping closed folds
+        // so placeholders anchored at the fold start remain visible.
+        if let Some((grapheme, highlight)) = self.next_inline_annotation_grapheme(char_pos) {
+            let grapheme = GraphemeWithSource::new(
+                grapheme.into(),
+                col,
+                self.text_fmt.tab_width,
+                GraphemeSource::VirtualText { highlight },
+            );
+            return Some(grapheme);
+        }
+
         if let Some(folded_chars) = self.skip_folded_chars(char_pos) {
             char_pos += folded_chars;
         }

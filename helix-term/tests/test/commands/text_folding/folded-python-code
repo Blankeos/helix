@@ -1,20 +1,20 @@
 # top comment
 
 
-class Fizz:
+class Fizz: …
 
 
 # comment
-def f(a, b):
+def f(a, b): …
     """
     doc comment
     doc comment
     doc comment
     """
 
-    class Nested:
+    class Nested: …
 
-    def nested(a, b):
+    def nested(a, b): …
         # interfering comment
         """
 
