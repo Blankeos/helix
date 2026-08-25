@@ -322,28 +322,64 @@ impl<'t> DocumentFormatter<'t> {
     }
 
     fn skip_folded_chars(&mut self, char_pos: usize) -> Option<usize> {
-        let (folded_chars, folded_lines) = self
-            .annotations
-            .folds
-            .consume_next(char_pos, |fold| fold.start.char)
-            .map(|fold| {
-                (
-                    next_grapheme_boundary(self.text, fold.end.char) - fold.start.char,
-                    fold.end.line - fold.start.line + 1,
-                )
-            })?;
+        // ExactPage: after props ends on `}) => (`, the next closed fold
+        // (paren/JSX) often starts at the landing char. Keep consuming so L12–22
+        // stay hidden — a single skip left those lines visible while motion
+        // still jumped to L23 via visual positioning inside the next fold.
+        let mut pos = char_pos;
+        let mut total_chars = 0usize;
+        let mut total_lines = 0usize;
+        let mut skipped_any = false;
 
-        if char_pos + folded_chars < self.text.len_chars() {
-            self.graphemes = self.text.slice(char_pos + folded_chars..).graphemes();
-        } else {
-            self.graphemes = RopeSlice::from("").graphemes();
+        loop {
+            let Some(fold) = self
+                .annotations
+                .folds
+                .consume_next(pos, |fold| fold.start.char)
+            else {
+                break;
+            };
+
+            let (end_line, end_char_abs, _) = self
+                .annotations
+                .folds
+                .container()
+                .map(|c| c.chain_adjacent_closed(self.text, fold))
+                .unwrap_or((fold.end.line, fold.end.char, fold.start_idx()));
+
+            // `move_vertically` may pass a line-truncated RopeSlice while fold
+            // annotations still use absolute document char indices. Clamp so
+            // `next_grapheme_boundary` cannot panic (ropey char_to_byte).
+            let end_char = end_char_abs.min(self.text.len_chars().saturating_sub(1));
+            let end = next_grapheme_boundary(self.text, end_char).min(self.text.len_chars());
+            let start = fold.start.char.min(end);
+            let folded_chars = end.saturating_sub(start);
+            let folded_lines = end_line.saturating_sub(fold.start.line).saturating_add(1);
+
+            if folded_chars == 0 && folded_lines == 0 {
+                break;
+            }
+
+            total_chars += folded_chars;
+            total_lines += folded_lines;
+            pos = char_pos + total_chars;
+            skipped_any = true;
+
+            if pos < self.text.len_chars() {
+                self.graphemes = self.text.slice(pos..).graphemes();
+            } else {
+                self.graphemes = RopeSlice::from("").graphemes();
+            }
+            self.annotations.reset_pos(pos);
         }
-        self.annotations.reset_pos(char_pos + folded_chars);
 
-        self.char_pos += folded_chars;
-        self.line_pos += folded_lines;
+        if !skipped_any {
+            return None;
+        }
 
-        Some(folded_chars)
+        self.char_pos += total_chars;
+        self.line_pos += total_lines;
+        Some(total_chars)
     }
 
     /// Move a word to the next visual line

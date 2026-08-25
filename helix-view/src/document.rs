@@ -2576,6 +2576,8 @@ impl Document {
                 // Only annotate outermost closed folds so nested closed bodies stay
                 // hidden. Prefer nesting links (shared-header JSX attrs ⊂ element)
                 // over start.char, which is identical for same-header folds.
+                // Also suppress folds that sit on the line immediately after another
+                // closed fold's end (ExactPage: JSX header L12 after props end L11).
                 let nested_in_closed = fold.super_fold(closed_container).is_some()
                     || closed_folds.iter().any(|other| {
                         other.start.header <= fold.start.header
@@ -2583,11 +2585,13 @@ impl Document {
                             && (other.start.header < fold.start.header
                                 || other.end.target > fold.end.target)
                     });
-                if nested_in_closed {
+                if nested_in_closed
+                    || closed_container.is_adjacent_continuation(text, *fold)
+                {
                     continue;
                 }
 
-                let placeholder = fold_placeholder(text, *fold);
+                let placeholder = fold_placeholder_chained(text, closed_container, *fold);
                 let header_line = text.char_to_line(fold.start.header);
                 let char_idx = line_end_char_index(&text, header_line);
                 annotations.push(InlineAnnotation::new(char_idx, placeholder));
@@ -2716,6 +2720,40 @@ impl Document {
     }
 }
 
+
+/// Placeholder for a closed fold, extending through bridge-adjacent closed
+/// folds so ExactPage props+paren becomes `{…})=>(…)` instead of `{…})=>(`.
+fn fold_placeholder_chained(
+    text: RopeSlice,
+    container: &FoldContainer,
+    fold: Fold<'_>,
+) -> Cow<'static, str> {
+    let base = fold_placeholder(text, fold);
+    let (_, _, end_idx) = container.chain_adjacent_closed(text, fold);
+    if end_idx == fold.start_idx() {
+        return base;
+    }
+    let chained = container.start_points()[end_idx].fold(container);
+    let chained_ph = fold_placeholder(text, chained);
+    let mut s = base.into_owned();
+    // `…})=>(` + chained `…)` → `…})=>(…)`
+    if let Some(last) = s.chars().last() {
+        if matches!(last, '(' | '{' | '[' | '<') {
+            s.pop();
+            if let Some(rest) = chained_ph.strip_prefix('…') {
+                s.push(last);
+                s.push('…');
+                s.push_str(rest);
+            } else {
+                s.push(last);
+                s.push_str(&chained_ph);
+            }
+            return Cow::Owned(s);
+        }
+    }
+    s.push_str(&chained_ph);
+    Cow::Owned(s)
+}
 
 /// Smart placeholder for a closed fold.
 /// Header already shows the opener; we append a single `…` plus trailing

@@ -509,18 +509,33 @@ impl<'a> TextItems<'a> for RopeGraphemes<'a> {
     fn consume_prev(annotations: &FoldAnnotations, slice: RopeSlice, byte_idx: usize) -> Option<usize> {
         // `byte_idx` may be any byte of the fold's last grapheme (not only end.byte)
         // after `idx -= 1` from the resume position.
-        let char_idx = slice.byte_to_char(byte_idx);
+        // Absolute fold start bytes can outrun a truncated RopeSlice — clamp.
+        let char_idx = slice.byte_to_char(byte_idx.min(slice.len_bytes().saturating_sub(1)));
         annotations
             .consume_prev(char_idx, |fold| fold.end.char)
-            .map(|fold| fold.start.byte)
+            .map(|fold| fold.start.byte.min(slice.len_bytes()))
     }
 
     fn consume_next(annotations: &FoldAnnotations, slice: RopeSlice, byte_idx: usize) -> Option<usize> {
         // Resume on the next grapheme boundary — `end.byte + 1` can land mid-cluster
         // (multi-byte UTF-8) and panic inside unicode-segmentation / FZ find.
+        // Fold annotations may still carry absolute document byte indices while
+        // `slice` is truncated (soft-wrap-off vertical motion); clamp to the
+        // slice so ropey/unicode-segmentation cannot panic.
+        // Also chain through adjacent closed folds (props end + next JSX header).
         annotations
             .consume_next(byte_idx, |fold| fold.start.byte)
-            .map(|fold| slice.next_grapheme_boundary(fold.end.byte))
+            .map(|fold| {
+                let end_byte_abs = annotations
+                    .container()
+                    .map(|c| {
+                        let (_, end_char, _) = c.chain_adjacent_closed(slice, fold);
+                        slice.char_to_byte(end_char.min(slice.len_chars()))
+                    })
+                    .unwrap_or(fold.end.byte);
+                let end_byte = end_byte_abs.min(slice.len_bytes().saturating_sub(1));
+                slice.next_grapheme_boundary(end_byte).min(slice.len_bytes())
+            })
     }
 }
 

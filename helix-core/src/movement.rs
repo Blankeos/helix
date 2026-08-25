@@ -138,14 +138,32 @@ pub fn move_vertically(
             Direction::Forward => {
                 let prev = new_line_idx;
                 new_line_idx = new_line_idx.saturating_add(1);
-                if let Some(fold) = annotations
+                // Syntax folds keep `start.line` on the visible header line.
+                // `j` from that header must skip the closed body. Also accept a
+                // fold whose start is the line we enter (first-hidden semantics).
+                // Try `prev` first: a later start leaves `current_index` in place
+                // for the `new_line_idx` probe; the reverse order would skip-past
+                // a header fold when probing `new_line_idx`.
+                let fold = annotations
                     .folds
-                    .consume_next(new_line_idx, |fold| fold.start.line)
-                {
-                    // Only jump when the closed fold actually starts on this line.
+                    .consume_next(prev, |fold| fold.start.line)
+                    .or_else(|| {
+                        annotations
+                            .folds
+                            .consume_next(new_line_idx, |fold| fold.start.line)
+                    });
+                if let Some(fold) = fold {
                     // Never move backward / stay put (that froze `j`).
-                    if fold.start.line == new_line_idx && fold.end.line >= fold.start.line {
-                        new_line_idx = fold.end.line.saturating_add(1).max(prev + 1);
+                    if fold.end.line >= fold.start.line
+                        && (fold.start.line == prev || fold.start.line == new_line_idx)
+                    {
+                        // Chain through adjacent closed folds (props L11 + JSX L12).
+                        let end_line = annotations
+                            .folds
+                            .container()
+                            .map(|c| c.chain_adjacent_closed(slice, fold).0)
+                            .unwrap_or(fold.end.line);
+                        new_line_idx = end_line.saturating_add(1).max(prev + 1);
                     } else {
                         new_line_idx = prev + 1;
                     }
@@ -161,17 +179,37 @@ pub fn move_vertically(
                     .folds
                     .consume_prev(new_line_idx, |fold| fold.end.line)
                 {
-                    // start.line is at least 0; never move forward while going up.
-                    new_line_idx = fold.start.line.saturating_sub(1).min(prev.saturating_sub(1));
+                    // Default: land on the line before the fold body (header).
+                    // If this fold continues a bridge-adjacent chain (ExactPage
+                    // paren after props), jump to the chain-head header instead
+                    // so `k` after a chained `j` isn't stuck in hidden lines.
+                    let start_line = annotations
+                        .folds
+                        .container()
+                        .and_then(|c| {
+                            let pred = c.adjacent_predecessor(slice, fold)?;
+                            let head = c.chain_adjacent_closed_backward(slice, pred);
+                            Some(slice.char_to_line(
+                                head.start.header.min(slice.len_chars().saturating_sub(1)),
+                            ))
+                        })
+                        .unwrap_or_else(|| fold.start.line.saturating_sub(1));
+                    new_line_idx = start_line.min(prev.saturating_sub(1));
                 }
             }
         }
     }
 
+    // Fold annotations keep absolute document indices. Truncating the rope to
+    // the destination line (historical soft-wrap-off optimization) makes
+    // `skip_folded_chars` feed those absolute ends into ropey and panic.
+    // TSX sets `soft-wrap.enable = false`, so arrow-down hits this path.
     let line = if new_line_idx >= slice.len_lines() - 1 {
         // there is no line terminator for the last line
         // so the logic below is not necessary here
         new_line_idx = slice.len_lines() - 1;
+        slice
+    } else if annotations.folds.container().is_some() {
         slice
     } else {
         // char_idx_at_visual_block_offset returns a one-past-the-end index
@@ -2881,6 +2919,81 @@ mod test {
                     \tfolded_expected = {folded_expected:?}\n",
                 )
             }
+        }
+
+        /// Regression: TSX forces soft-wrap off, so `move_vertically` used to
+        /// truncate the RopeSlice to the destination line while fold annotations
+        /// still carried absolute document char indices. Nested closed folds
+        /// (ErrorDisplay attrs + arrow-fn body) then panicked in ropey:
+        /// `Char index out of bounds: char index 897, Rope/RopeSlice char length 452`.
+        #[test]
+        fn move_vertically_softwrap_off_nested_closed_folds_no_panic() {
+            // Mirrors ../quarta/src/pages/_error/+Page.tsx ErrorDisplay region.
+            let text = ropey::Rope::from(
+                "function ErrorDisplay(props: Props) {\n\
+                 \tconst [shown, setShown] = React.useState(dev);\n\
+                 \treturn (\n\
+                 \t\t<div className=\"...\">\n\
+                 \t\t\t{shown ? (\n\
+                 \t\t\t\t<div className=\"...\">\n\
+                 \t\t\t\t\t{props.error.stack.split(\"\\n\").map((line, i) => (\n\
+                 \t\t\t\t\t\t<code key={i}>{line}</code>\n\
+                 \t\t\t\t\t))}\n\
+                 \t\t\t\t</div>\n\
+                 \t\t\t) : null}\n\
+                 \t\t</div>\n\
+                 \t);\n\
+                 }\n",
+            );
+            let slice = text.slice(..);
+
+            // Outer fold on the JSX element header; nested fold on the map arrow-fn.
+            // Both closed like: za on nested (L11), then za on outer (L8).
+            let outer_header_line = 3usize;
+            let outer_target = 3..=11usize;
+            let nested_header_line = 6usize;
+            let nested_target = 6..=8usize;
+
+            let container = FoldContainer::from(
+                slice,
+                vec![
+                    utils::new_fold_points(slice, "jsx", outer_header_line, outer_target.clone()),
+                    utils::new_fold_points(slice, "paren", nested_header_line, nested_target),
+                ],
+            );
+
+            let annotations = &mut TextAnnotations::default();
+            annotations.add_folds(&container);
+
+            // Cursor on outer fold header; soft-wrap off (TSX default).
+            let cursor = slice.line_to_char(outer_header_line)
+                + slice
+                    .line(outer_header_line)
+                    .first_non_whitespace_char()
+                    .unwrap_or(0);
+            let range = Range::point(cursor);
+            let text_fmt = TextFormat {
+                soft_wrap: false,
+                ..TextFormat::default()
+            };
+
+            let moved = move_vertically(
+                slice,
+                range,
+                Direction::Forward,
+                1,
+                Movement::Move,
+                &text_fmt,
+                annotations,
+            );
+
+            let outer_end_line_end = slice.line_to_char(outer_target.end().saturating_add(1));
+            // Must skip the whole closed body, not walk into truncated lines / panic.
+            assert!(
+                moved.head >= outer_end_line_end,
+                "expected j from closed fold header to land past fold body (char {outer_end_line_end}), got {}",
+                moved.head
+            );
         }
     }
 }

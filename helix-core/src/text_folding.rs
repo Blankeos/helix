@@ -754,6 +754,127 @@ impl FoldContainer {
             .collect()
     }
 
+    /// Extend a closed fold through immediately following closed folds when the
+    /// end line is a syntactic bridge (ExactPage: `}) => (` then JSX on next line).
+    ///
+    /// Plain adjacent closed folds (fixture lines 58/60/62) must NOT merge — only
+    /// bridge when the end line still opens another expression after its closers.
+    pub fn chain_adjacent_closed<'a>(
+        &'a self,
+        text: RopeSlice,
+        fold: Fold<'a>,
+    ) -> (usize, usize, usize) {
+        let mut end_line = fold.end.line;
+        let mut end_char = fold.end.char.min(text.len_chars().saturating_sub(1));
+        let mut end_idx = fold.start_idx();
+        loop {
+            if !line_is_fold_bridge(text, end_line) {
+                break;
+            }
+            // Prefer a closed fold whose header shares this bridge line and
+            // whose body starts after us (ExactPage paren on `}) => (`), else
+            // the next line's closed header (JSX on L12).
+            let same_line = self
+                .folds_with_header_on_line(text, end_line)
+                .into_iter()
+                .filter(|&i| {
+                    i != end_idx
+                        && self.start_points[i].closed
+                        && self.start_points[i].header < text.len_chars()
+                })
+                .map(|i| self.start_points[i].fold(self))
+                .filter(|next| next.start.char >= end_char || next.start.line >= end_line)
+                .max_by_key(|next| next.end.char);
+
+            let next = if let Some(next) = same_line {
+                next
+            } else {
+                let next_header_line = end_line.saturating_add(1);
+                if next_header_line >= text.len_lines() {
+                    break;
+                }
+                let Some(next_i) = self
+                    .folds_with_header_on_line(text, next_header_line)
+                    .into_iter()
+                    .find(|&i| {
+                        self.start_points[i].closed
+                            && self.start_points[i].header < text.len_chars()
+                    })
+                else {
+                    break;
+                };
+                self.start_points[next_i].fold(self)
+            };
+
+            if next.end.line < end_line || next.end.char < end_char {
+                break;
+            }
+            end_line = next.end.line;
+            end_char = next.end.char.min(text.len_chars().saturating_sub(1));
+            end_idx = next.start_idx();
+        }
+        (end_line, end_char, end_idx)
+    }
+
+    /// True when `fold` is a closed fold whose header sits on/after another closed
+    /// fold's bridge end line (ExactPage: paren header on L11 after props, or
+    /// JSX header on L12 after `}) => (`), so it should not get its own `…`.
+    pub fn is_adjacent_continuation(&self, text: RopeSlice, fold: Fold<'_>) -> bool {
+        self.adjacent_predecessor(text, fold).is_some()
+    }
+
+    /// Closed fold that immediately precedes `fold` across a syntactic bridge,
+    /// if any (ExactPage: props object before the paren/JSX chain).
+    pub fn adjacent_predecessor<'a>(
+        &'a self,
+        text: RopeSlice,
+        fold: Fold<'a>,
+    ) -> Option<Fold<'a>> {
+        if !fold.is_closed() || fold.start.header == 0 || fold.start.header >= text.len_chars() {
+            return None;
+        }
+        let header_line = text.char_to_line(fold.start.header);
+        self.start_points.iter().find_map(|sfp| {
+            if !sfp.closed {
+                return None;
+            }
+            let other = sfp.fold(self);
+            // Must start before us; skip parents that contain us.
+            if other.start.header >= fold.start.header {
+                return None;
+            }
+            if other.start.header <= fold.start.header && other.end.target >= fold.end.target {
+                return None;
+            }
+            // Same-line bridge (`}) => (` hosts the paren header) or next-line.
+            if other.end.line == header_line && line_is_fold_bridge(text, other.end.line) {
+                return Some(other);
+            }
+            if header_line > 0
+                && other.end.line == header_line - 1
+                && line_is_fold_bridge(text, other.end.line)
+            {
+                return Some(other);
+            }
+            None
+        })
+    }
+
+    /// Walk backward across bridge-adjacent closed folds to the chain head.
+    /// Used by `k` after a chained `j` so we land on the props header, not
+    /// inside the hidden paren/JSX body.
+    pub fn chain_adjacent_closed_backward<'a>(
+        &'a self,
+        text: RopeSlice,
+        fold: Fold<'a>,
+    ) -> Fold<'a> {
+        let mut current = fold;
+        while let Some(prev) = self.adjacent_predecessor(text, current) {
+            current = prev;
+        }
+        current
+    }
+
     /// Replace regions from a fresh folds.scm/indent scan, preserving closed
     /// state by best overlapping range match.
     pub fn recompute(
@@ -1344,4 +1465,42 @@ impl<'a> FoldAnnotations<'a> {
             .map(|fold| fold.end.line - fold.start.line + 1)
             .sum()
     }
+}
+
+/// True when `line` looks like a syntactic bridge after a closed fold body —
+/// closers followed by an opener that continues onto the next line.
+///
+/// ExactPage: `}) => (` ends the props object and opens the arrow-fn JSX body.
+/// Fixture folds that simply end on a normal text line must not match.
+fn line_is_fold_bridge(text: RopeSlice, line: usize) -> bool {
+    if line >= text.len_lines() {
+        return false;
+    }
+    let line_slice = text.line(line);
+    let trimmed: String = line_slice
+        .chars()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| *c != '\n' && *c != '\r')
+        .collect::<String>()
+        .trim_end()
+        .to_string();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Must start with a closer from the previous construct.
+    let first = trimmed.chars().next().unwrap_or('\0');
+    if !matches!(first, '}' | ')' | ']' | '>') {
+        return false;
+    }
+    // And still open something afterward (paren / brace / bracket / JSX / arrow).
+    let rest = trimmed.trim_start_matches(|c: char| {
+        matches!(c, '}' | ')' | ']' | '>' | ',' | ';' | '.')
+            || c.is_whitespace()
+    });
+    rest.starts_with('(')
+        || rest.starts_with('{')
+        || rest.starts_with('[')
+        || rest.starts_with('<')
+        || rest.starts_with("=>")
+        || rest.contains("=>")
 }

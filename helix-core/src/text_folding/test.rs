@@ -596,3 +596,167 @@ fn normalize_keeps_syntax_fold_target_lines() {
         paren.end.line
     );
 }
+
+
+#[test]
+fn exactpage_props_then_jsx_visibility() {
+    use crate::doc_formatter::{DocumentFormatter, TextFormat};
+    use crate::movement::{self, Direction, Movement};
+    use crate::selection::Range;
+    use crate::text_annotations::TextAnnotations;
+    use crate::text_folding::test_utils::new_fold_points;
+    use ropey::Rope;
+
+    let text = Rope::from_str(include_str!(
+        "/Users/carlo/Desktop/Projects/quarta/src/pages/_error/+Page.tsx"
+    ));
+    let slice = text.slice(..);
+
+    // Real TSX fold ranges from dump:
+    // #2 object props L6-L11
+    // #3 arrow_function L6-L22
+    // #4 parenthesized_expression L11-L22
+    // #5 jsx_element L12-L22
+    // (0-based lines: 5,5,10,11)
+    // new_fold_points creates folds closed-by-default; open the ones `za` didn't close.
+    let folds = vec![
+        new_fold_points(slice, "object", 5, 6..=10),
+        new_fold_points(slice, "arrow", 5, 6..=21),
+        new_fold_points(slice, "paren", 10, 11..=21),
+        new_fold_points(slice, "jsx", 11, 12..=21),
+    ];
+    let mut container = FoldContainer::from(slice, folds);
+    for i in 0..container.start_points().len() {
+        container.set_closed(i, false);
+    }
+
+    // User repro: za on L11 → `}) => (…)` (paren), then za on L8 → props object.
+    // (Not jsx-then-object — that path already passed and hid L12–22.)
+    let paren_idx = container
+        .start_points()
+        .iter()
+        .position(|s| s.object == crate::text_folding::FoldObject::TextObject("paren"))
+        .unwrap();
+    let object_idx = container
+        .start_points()
+        .iter()
+        .position(|s| s.object == crate::text_folding::FoldObject::TextObject("object"))
+        .unwrap();
+    container.set_closed(paren_idx, true);
+    container.set_closed(object_idx, true);
+
+    let closed = container.closed_only();
+    println!("closed folds:");
+    for sfp in closed.start_points() {
+        let f = sfp.fold(&closed);
+        println!(
+            "  {:?} header_line={} start.line={} end.line={} closed={}",
+            f.object(),
+            slice.char_to_line(f.start.header),
+            f.start.line,
+            f.end.line,
+            f.start.closed
+        );
+    }
+
+    // Placeholder filter (same logic as document.rs)
+    let closed_folds: Vec<_> = closed
+        .start_points()
+        .iter()
+        .map(|s| s.fold(&closed))
+        .collect();
+    let mut placeholder_lines = Vec::new();
+    for fold in &closed_folds {
+        let nested_in_closed = fold.super_fold(&closed).is_some()
+            || closed_folds.iter().any(|other| {
+                other.start.header <= fold.start.header
+                    && other.end.target >= fold.end.target
+                    && (other.start.header < fold.start.header
+                        || other.end.target > fold.end.target)
+            })
+            || closed.is_adjacent_continuation(slice, *fold);
+        let header_line = slice.char_to_line(fold.start.header);
+        println!(
+            "placeholder candidate {:?} L{} nested={}",
+            fold.object(),
+            header_line + 1,
+            nested_in_closed
+        );
+        if !nested_in_closed {
+            placeholder_lines.push(header_line + 1);
+        }
+    }
+    println!("placeholder lines: {placeholder_lines:?}");
+
+    // Render visible physical lines via DocumentFormatter (soft-wrap off like TSX)
+    let mut annotations = TextAnnotations::default();
+    annotations.add_folds(&closed);
+    let text_fmt = TextFormat {
+        soft_wrap: false,
+        viewport_width: 120,
+        ..TextFormat::default()
+    };
+    let mut visible_lines = Vec::new();
+    let mut last_line = None;
+    for g in DocumentFormatter::new_at_prev_checkpoint(slice, &text_fmt, &annotations, 0) {
+        if !g.is_virtual() {
+            if last_line != Some(g.line_idx) {
+                visible_lines.push(g.line_idx + 1);
+                last_line = Some(g.line_idx);
+            }
+        }
+    }
+    println!("visible physical lines: {visible_lines:?}");
+
+    // Motion from props header L6
+    let cursor = slice.line_to_char(5)
+        + slice.line(5).first_non_whitespace_char().unwrap_or(0);
+    let mut motion_ann = TextAnnotations::default();
+    motion_ann.add_folds(&closed);
+    let moved = movement::move_vertically(
+        slice,
+        Range::point(cursor),
+        Direction::Forward,
+        1,
+        Movement::Move,
+        &text_fmt,
+        &mut motion_ann,
+    );
+    let landed = slice.char_to_line(moved.head) + 1;
+    println!("j from L6 lands on L{landed}");
+
+    // Nested JSX must stay hidden while closed, and adjacent closed JSX should
+    // chain so one `j` from the props header lands past the whole region.
+    assert!(
+        !visible_lines.iter().any(|&l| (12..=22).contains(&l)),
+        "jsx L12–22 should stay hidden under the props fold, visible={visible_lines:?}"
+    );
+    assert!(
+        !placeholder_lines.contains(&11) && !placeholder_lines.contains(&12),
+        "paren/JSX after props bridge must not get their own placeholder, placeholders={placeholder_lines:?}"
+    );
+    assert!(
+        landed >= 23,
+        "expected j from props header to chain past JSX (L23+), got L{landed}"
+    );
+
+    // `k` after that jump must return to the props header, not freeze inside
+    // the hidden paren/JSX body.
+    let mut back_ann = TextAnnotations::default();
+    back_ann.add_folds(&closed);
+    let back = movement::move_vertically(
+        slice,
+        moved,
+        Direction::Backward,
+        1,
+        Movement::Move,
+        &text_fmt,
+        &mut back_ann,
+    );
+    let back_line = slice.char_to_line(back.head) + 1;
+    println!("k from L{landed} lands on L{back_line}");
+    assert_eq!(
+        back_line, 6,
+        "expected k after chained j to land on props header L6, got L{back_line}"
+    );
+}
