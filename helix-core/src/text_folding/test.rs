@@ -760,3 +760,373 @@ fn exactpage_props_then_jsx_visibility() {
         "expected k after chained j to land on props header L6, got L{back_line}"
     );
 }
+
+#[test]
+fn expand_selection_for_comments_single_closed_fold() {
+    use crate::text_folding::test_utils::new_fold_points;
+    use crate::{Rope, Selection};
+
+    let doc = Rope::from("fn foo() {\n    let x = 1;\n    let y = 2;\n}\n");
+    let text = doc.slice(..);
+    let container = FoldContainer::from(text, vec![new_fold_points(text, "fn", 0, 1..=3)]);
+    assert!(container.start_points()[0].closed);
+
+    // Cursor on header line should expand to cover hidden body through line 3.
+    let cursor = text.line_to_char(0) + 1;
+    let sel = Selection::point(cursor);
+    let expanded = container.expand_selection_for_comments(text, &sel);
+    let (start_line, end_line) = expanded.primary().line_range(text);
+    assert_eq!((start_line, end_line), (0, 3), "expanded={expanded:?}");
+
+    // Open fold must not expand.
+    let mut open = container.clone();
+    open.set_closed(0, false);
+    let expanded_open = open.expand_selection_for_comments(text, &sel);
+    assert_eq!(expanded_open.primary(), sel.primary());
+}
+
+#[test]
+fn expand_selection_for_comments_nested_and_adjacent() {
+    use crate::text_folding::test_utils::new_fold_points;
+    use crate::{Range, Rope, Selection};
+    use smallvec::smallvec;
+
+    let src = concat!(
+        "fn outer() {\n",       // 0
+        "    let a = 1;\n",     // 1
+        "    fn inner() {\n",   // 2
+        "        let x = 1;\n", // 3
+        "    }\n",              // 4
+        "    let b = 2;\n",     // 5
+        "}\n",                  // 6
+        "fn sibling() {\n",     // 7
+        "    let z = 3;\n",     // 8
+        "}\n",                  // 9
+    );
+    let doc = Rope::from(src);
+    let text = doc.slice(..);
+    let container = FoldContainer::from(
+        text,
+        vec![
+            new_fold_points(text, "outer", 0, 1..=6),
+            new_fold_points(text, "inner", 2, 3..=4),
+            new_fold_points(text, "sibling", 7, 8..=9),
+        ],
+    );
+    // Outer header expands through outer end, covering nested inner too.
+    let outer_cursor = text.line_to_char(0) + 1;
+    let expanded_outer =
+        container.expand_selection_for_comments(text, &Selection::point(outer_cursor));
+    assert_eq!(
+        expanded_outer.primary().line_range(text),
+        (0, 6),
+        "outer should cover nested body"
+    );
+
+    // Inner-only cursor must not pull in unrelated parent/sibling text.
+    let inner_cursor = text.line_to_char(2) + 4;
+    let expanded_inner =
+        container.expand_selection_for_comments(text, &Selection::point(inner_cursor));
+    assert_eq!(
+        expanded_inner.primary().line_range(text),
+        (2, 4),
+        "inner must stay within its own body"
+    );
+
+    // Adjacent sibling header alone must not include the other sibling.
+    let sibling_cursor = text.line_to_char(7) + 1;
+    let expanded_sibling =
+        container.expand_selection_for_comments(text, &Selection::point(sibling_cursor));
+    assert_eq!(
+        expanded_sibling.primary().line_range(text),
+        (7, 9),
+        "sibling must not leak into outer"
+    );
+
+    // Selecting both outer and sibling headers covers everything.
+    let both = Selection::new(
+        smallvec![
+            Range::new(text.line_to_char(0), text.line_to_char(1)),
+            Range::new(text.line_to_char(7), text.line_to_char(8)),
+        ],
+        1,
+    );
+    let expanded_both = container.expand_selection_for_comments(text, &both);
+    assert_eq!(expanded_both.len(), 2);
+    assert_eq!(expanded_both.primary_index(), 1);
+    let mut lines: Vec<_> = expanded_both
+        .ranges()
+        .iter()
+        .map(|r| r.line_range(text))
+        .collect();
+    lines.sort();
+    assert_eq!(lines, vec![(0, 6), (7, 9)]);
+}
+
+#[test]
+fn expand_selection_for_comments_direction_and_eof_unicode() {
+    use crate::movement::Direction;
+    use crate::text_folding::test_utils::new_fold_points;
+    use crate::{Range, Rope, Selection};
+    use smallvec::smallvec;
+
+    // EOF without trailing newline: fold ends on last line.
+    let doc = Rope::from("fn foo() {\n    let x = 1;\n}");
+    let text = doc.slice(..);
+    assert_eq!(text.len_lines(), 3);
+    let container = FoldContainer::from(text, vec![new_fold_points(text, "fn", 0, 1..=2)]);
+    let cursor = text.line_to_char(0);
+    let expanded = container.expand_selection_for_comments(text, &Selection::point(cursor));
+    assert_eq!(expanded.primary().line_range(text), (0, 2));
+    assert_eq!(expanded.primary().to(), text.len_chars());
+
+    // Backward direction is preserved.
+    let start = text.line_to_char(0) + 2;
+    let backward = Selection::new(smallvec![Range::new(start + 1, start)], 0);
+    assert_eq!(backward.primary().direction(), Direction::Backward);
+    let expanded_backward = container.expand_selection_for_comments(text, &backward);
+    assert_eq!(
+        expanded_backward.primary().direction(),
+        Direction::Backward,
+        "direction must survive expansion"
+    );
+    assert_eq!(expanded_backward.primary().line_range(text), (0, 2));
+
+    // Unicode header/body: char indices, not bytes.
+    let udoc = Rope::from("fn föö() { // 🦀\n    let x = \"héllo 🦀\";\n}\n");
+    let utext = udoc.slice(..);
+    let ucontainer = FoldContainer::from(utext, vec![new_fold_points(utext, "fn", 0, 1..=2)]);
+    let ucursor = utext.line_to_char(0) + 2;
+    let uexpanded = ucontainer.expand_selection_for_comments(utext, &Selection::point(ucursor));
+    assert_eq!(uexpanded.primary().line_range(utext), (0, 2));
+    // Expanded range must remain on grapheme/char boundaries.
+    assert!(uexpanded.primary().to() <= utext.len_chars());
+}
+
+#[test]
+fn expand_selection_for_comments_bridge_chain() {
+    use crate::text_folding::test_utils::new_fold_points;
+    use crate::{Rope, Selection};
+
+    // Props object ending on a syntactic bridge `}) => (` chains into the
+    // following paren/JSX fold. Plain adjacent folds must NOT chain.
+    let src = concat!(
+        "const ErrorDisplay = (props: {\n", // 0
+        "  code: string\n",                 // 1
+        "  title: string\n",                // 2
+        "  message: string\n",              // 3
+        "  children?: JSX.Element\n",       // 4
+        "}) => (\n",                        // 5 bridge
+        "  <div class=\"outer\">\n",        // 6
+        "    <h1>x</h1>\n",                 // 7
+        "  </div>\n",                       // 8
+        ")\n",                              // 9
+    );
+    let doc = Rope::from(src);
+    let text = doc.slice(..);
+    let container = FoldContainer::from(
+        text,
+        vec![
+            new_fold_points(text, "object", 0, 1..=5),
+            new_fold_points(text, "paren", 5, 6..=9),
+        ],
+    );
+    // Both closed: selecting the first header must chain through the bridge.
+    let first = Selection::point(text.line_to_char(0) + 1);
+    let expanded = container.expand_selection_for_comments(text, &first);
+    assert_eq!(
+        expanded.primary().line_range(text),
+        (0, 9),
+        "bridge-adjacent chain must be included"
+    );
+
+    // Selecting only the second header must not pull in the predecessor.
+    let second = Selection::point(text.line_to_char(5) + 1);
+    let expanded_second = container.expand_selection_for_comments(text, &second);
+    assert_eq!(
+        expanded_second.primary().line_range(text),
+        (5, 9),
+        "later chain link must not include predecessor"
+    );
+
+    // Plain adjacent folds (no bridge) must not chain.
+    let plain = Rope::from("fn a() {\n    x\n}\nfn b() {\n    y\n}\n");
+    let ptext = plain.slice(..);
+    let pcontainer = FoldContainer::from(
+        ptext,
+        vec![
+            new_fold_points(ptext, "a", 0, 1..=2),
+            new_fold_points(ptext, "b", 3, 4..=5),
+        ],
+    );
+    let only_a = pcontainer
+        .expand_selection_for_comments(ptext, &Selection::point(ptext.line_to_char(0) + 1));
+    assert_eq!(
+        only_a.primary().line_range(ptext),
+        (0, 2),
+        "plain siblings must not merge"
+    );
+}
+
+#[test]
+fn recompute_same_header_nested_inner_only_closed() {
+    use crate::text_folding::test_utils::new_fold_points;
+    use crate::{Rope, RopeSlice};
+    use helix_stdx::rope::RopeSliceExt;
+
+    // Two nested fresh regions share the same header char and object; only
+    // their target spans differ. Restoring an inner-only closed fold must
+    // prefer the exact inner span, not the first (outer) candidate.
+    let doc = Rope::from("h0\nb1\nb2\nb3\nb4\nb5\n");
+    let text: RopeSlice = doc.slice(..);
+    let header = text.line_to_char(0) + text.line(0).first_non_whitespace_char().unwrap();
+    let outer_target = {
+        let s = text.line_to_char(1) + text.line(1).first_non_whitespace_char().unwrap();
+        let e = text.line_to_char(5) + text.line(5).last_non_whitespace_char().unwrap();
+        s..=e
+    };
+    let inner_target = {
+        let s = text.line_to_char(1) + text.line(1).first_non_whitespace_char().unwrap();
+        let e = text.line_to_char(3) + text.line(3).last_non_whitespace_char().unwrap();
+        s..=e
+    };
+    let object = FoldObject::TextObject("test");
+    let (outer_sfp, outer_efp) =
+        Fold::new_points_closed(text, object.clone(), header, &outer_target, false);
+    let (inner_sfp, inner_efp) =
+        Fold::new_points_closed(text, object.clone(), header, &inner_target, true);
+    let mut container =
+        FoldContainer::from(text, vec![(outer_sfp, outer_efp), (inner_sfp, inner_efp)]);
+    assert_eq!(container.len(), 2);
+
+    // Fresh rescan yields the same two spans, both open.
+    let fresh = vec![
+        (object.clone(), header, outer_target.clone()),
+        (object.clone(), header, inner_target.clone()),
+    ];
+    container.recompute(text, fresh);
+
+    assert_eq!(container.len(), 2, "one-to-one must keep both regions");
+    // Identify outer/inner by target span (same header).
+    let mut states: Vec<(usize, usize, bool)> = container
+        .start_points()
+        .iter()
+        .map(|s| {
+            let end = container.end_points()[s.link].target;
+            (s.target, end, s.closed)
+        })
+        .collect();
+    states.sort();
+    assert_eq!(states.len(), 2);
+    // Outer (larger span) must stay open; inner (exact) must stay closed.
+    let outer_end = text.line_to_char(5) + text.line(5).last_non_whitespace_char().unwrap();
+    let inner_end = text.line_to_char(3) + text.line(3).last_non_whitespace_char().unwrap();
+    let outer_state = states.iter().find(|(_, e, _)| *e == outer_end).unwrap();
+    let inner_state = states.iter().find(|(_, e, _)| *e == inner_end).unwrap();
+    assert!(!outer_state.2, "outer must stay open, got {states:?}");
+    assert!(
+        inner_state.2,
+        "inner exact span must restore closed, got {states:?}"
+    );
+}
+
+#[test]
+fn recompute_same_header_nested_both_closed_one_to_one() {
+    use crate::{Rope, RopeSlice};
+    use helix_stdx::rope::RopeSliceExt;
+
+    let doc = Rope::from("h0\nb1\nb2\nb3\nb4\nb5\n");
+    let text: RopeSlice = doc.slice(..);
+    let header = text.line_to_char(0) + text.line(0).first_non_whitespace_char().unwrap();
+    let outer_target = {
+        let s = text.line_to_char(1) + text.line(1).first_non_whitespace_char().unwrap();
+        let e = text.line_to_char(5) + text.line(5).last_non_whitespace_char().unwrap();
+        s..=e
+    };
+    let inner_target = {
+        let s = text.line_to_char(1) + text.line(1).first_non_whitespace_char().unwrap();
+        let e = text.line_to_char(3) + text.line(3).last_non_whitespace_char().unwrap();
+        s..=e
+    };
+    let object = FoldObject::TextObject("test");
+    let (o_s, o_e) = Fold::new_points_closed(text, object.clone(), header, &outer_target, true);
+    let (i_s, i_e) = Fold::new_points_closed(text, object.clone(), header, &inner_target, true);
+    let mut container = FoldContainer::from(text, vec![(o_s, o_e), (i_s, i_e)]);
+    assert!(container.start_points().iter().all(|s| s.closed));
+
+    let fresh = vec![
+        (object.clone(), header, outer_target),
+        (object.clone(), header, inner_target),
+    ];
+    container.recompute(text, fresh);
+
+    assert_eq!(container.len(), 2);
+    assert!(
+        container.start_points().iter().all(|s| s.closed),
+        "both nested folds must restore closed one-to-one, got {:?}",
+        container.start_points()
+    );
+    // Ensure they are distinct spans (outer vs inner), not both mapped to outer.
+    let mut ends: Vec<usize> = container
+        .start_points()
+        .iter()
+        .map(|s| container.end_points()[s.link].target)
+        .collect();
+    ends.sort();
+    ends.dedup();
+    assert_eq!(
+        ends.len(),
+        2,
+        "must keep distinct outer/inner ends, got {ends:?}"
+    );
+}
+
+#[test]
+fn recompute_same_header_rescan_edit_prefers_closest_boundaries() {
+    use crate::{Rope, RopeSlice};
+    use helix_stdx::rope::RopeSliceExt;
+
+    // Rescan after an edit extends the inner body by one line. The old inner
+    // closed fold must follow its closest fresh inner span, not the outer,
+    // even though overlap sizes tie.
+    let doc = Rope::from("h0\nb1\nb2\nb3\nb4\nb5\n");
+    let text: RopeSlice = doc.slice(..);
+    let header = text.line_to_char(0) + text.line(0).first_non_whitespace_char().unwrap();
+    let mk_target = |from_line: usize, to_line: usize| {
+        let s = text.line_to_char(from_line)
+            + text.line(from_line).first_non_whitespace_char().unwrap();
+        let e = text.line_to_char(to_line) + text.line(to_line).last_non_whitespace_char().unwrap();
+        s..=e
+    };
+    let object = FoldObject::TextObject("test");
+    let old_outer = mk_target(1, 5);
+    let old_inner = mk_target(1, 3);
+    let (o_s, o_e) = Fold::new_points_closed(text, object.clone(), header, &old_outer, false);
+    let (i_s, i_e) = Fold::new_points_closed(text, object.clone(), header, &old_inner, true);
+    let mut container = FoldContainer::from(text, vec![(o_s, o_e), (i_s, i_e)]);
+
+    // Fresh rescan: inner grew to 1..=4, outer unchanged.
+    let fresh_inner = mk_target(1, 4);
+    let fresh_outer = mk_target(1, 5);
+    container.recompute(
+        text,
+        vec![
+            (object.clone(), header, fresh_outer.clone()),
+            (object.clone(), header, fresh_inner.clone()),
+        ],
+    );
+
+    assert_eq!(container.len(), 2);
+    let closed: Vec<(usize, usize)> = container
+        .start_points()
+        .iter()
+        .filter(|s| s.closed)
+        .map(|s| (s.target, container.end_points()[s.link].target))
+        .collect();
+    assert_eq!(closed.len(), 1, "only inner must be closed, got {closed:?}");
+    assert_eq!(
+        closed[0],
+        (*fresh_inner.start(), *fresh_inner.end()),
+        "closed must be closest fresh inner span, got {closed:?}"
+    );
+}

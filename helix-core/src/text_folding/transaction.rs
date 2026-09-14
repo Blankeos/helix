@@ -215,21 +215,20 @@ impl<'a> UpdatePosition<RopeSlice<'a>> for ComponentUpdater<'a> {
         // start of insertion -> X
         // end of insertion -> Y
         // after insertion -> b
+        //
+        // Header/StartTarget/EndTarget are inclusive char positions. An
+        // insertion immediately before the referenced char must shift it
+        // forward (after) so it keeps pointing at the same logical char.
+        // This matters for comment prefixes (`// `) inserted at a folded
+        // body's line start: the fold's last line (`}`) sits at the insertion
+        // point and must move after the prefix, otherwise the block is
+        // truncated and a repeat toggle only affects the header.
         #[rustfmt::skip]
         match self.component {
-            // before insertion
-            EndTarget
-                => self.set_pos(prev_grapheme_boundary(*text, new_pos)),
-
-            // start of insertion
-            // _ => self.set_pos(new_pos),
-
-            // end of insertion
-            // _ => self.set_pos(prev_grapheme_boundary(*text, new_pos + fragment.chars().count())),
-
-            // after insertion
+            // after insertion (keep pointing at the same logical char)
             Header
             | StartTarget
+            | EndTarget
                 => self.set_pos(new_pos + fragment.chars().count()),
         };
     }

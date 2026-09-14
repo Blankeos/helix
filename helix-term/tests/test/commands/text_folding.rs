@@ -1712,3 +1712,391 @@ async fn toggle_fold() -> anyhow::Result<()> {
     )
     .await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folded_line_comment_covers_hidden_body() -> anyhow::Result<()> {
+    let source = "fn main() {\n    foo();\n}\n";
+    let temp = tempfile::Builder::new().suffix(".rs").tempfile()?;
+    std::fs::write(temp.path(), source)?;
+    {
+        let mut app = AppBuilder::new()
+            .with_file(temp.path(), None)
+            .with_lang_loader(helpers::test_syntax_loader(None))
+            .build()
+            .unwrap();
+        test_key_sequence(
+            &mut app,
+            Some("ggzC"),
+            Some(&|app| {
+                let (view, doc) = current_ref!(&app.editor);
+                assert_eq!(doc.text().to_string(), source);
+                let container = doc
+                    .fold_container(view.id)
+                    .expect("fold container must exist");
+                assert!(
+                    container.start_points().iter().any(|s| s.closed),
+                    "expected closed fold after ggzC"
+                );
+            }),
+            false,
+        )
+        .await?;
+    }
+    {
+        let mut app = AppBuilder::new()
+            .with_file(temp.path(), None)
+            .with_lang_loader(helpers::test_syntax_loader(None))
+            .build()
+            .unwrap();
+        test_key_sequence(
+            &mut app,
+            Some("ggzC<space>c"),
+            Some(&|app| {
+                let (view, doc) = current_ref!(&app.editor);
+                assert_eq!(
+                    doc.text().to_string(),
+                    "// fn main() {\n//     foo();\n// }\n"
+                );
+                let container = doc
+                    .fold_container(view.id)
+                    .expect("fold container must exist");
+                assert!(
+                    container.start_points().iter().any(|s| s.closed),
+                    "fold must stay closed after comment"
+                );
+            }),
+            false,
+        )
+        .await?;
+    }
+    {
+        let mut app = AppBuilder::new()
+            .with_file(temp.path(), None)
+            .with_lang_loader(helpers::test_syntax_loader(None))
+            .build()
+            .unwrap();
+        test_key_sequence(
+            &mut app,
+            Some("ggzC<space>c<space>c"),
+            Some(&|app| {
+                let (view, doc) = current_ref!(&app.editor);
+                assert_eq!(doc.text().to_string(), source);
+                let container = doc
+                    .fold_container(view.id)
+                    .expect("fold container must exist");
+                assert!(
+                    container.start_points().iter().any(|s| s.closed),
+                    "fold must stay closed after uncomment"
+                );
+            }),
+            false,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folded_block_comment_wraps_hidden_body() -> anyhow::Result<()> {
+    let source = "fn main() {\n    foo();\n}\n";
+    let temp = tempfile::Builder::new().suffix(".rs").tempfile()?;
+    std::fs::write(temp.path(), source)?;
+    {
+        let mut app = AppBuilder::new()
+            .with_file(temp.path(), None)
+            .with_lang_loader(helpers::test_syntax_loader(None))
+            .build()
+            .unwrap();
+        test_key_sequence(
+            &mut app,
+            Some("ggzC"),
+            Some(&|app| {
+                let (view, doc) = current_ref!(&app.editor);
+                assert_eq!(doc.text().to_string(), source);
+                let container = doc
+                    .fold_container(view.id)
+                    .expect("fold container must exist");
+                assert!(
+                    container.start_points().iter().any(|s| s.closed),
+                    "expected closed fold after ggzC"
+                );
+            }),
+            false,
+        )
+        .await?;
+    }
+    {
+        let mut app = AppBuilder::new()
+            .with_file(temp.path(), None)
+            .with_lang_loader(helpers::test_syntax_loader(None))
+            .build()
+            .unwrap();
+        test_key_sequence(
+            &mut app,
+            Some("ggzC<space>C"),
+            Some(&|app| {
+                let (view, doc) = current_ref!(&app.editor);
+                let text = doc.text().to_string();
+                assert!(
+                    text.starts_with("/* fn main() {"),
+                    "block header must be wrapped, got {text:?}"
+                );
+                assert!(
+                    text.contains("} */"),
+                    "block end must be after hidden closer, got {text:?}"
+                );
+                let container = doc
+                    .fold_container(view.id)
+                    .expect("fold container must exist");
+                assert!(
+                    container.start_points().iter().any(|s| s.closed),
+                    "fold must stay closed after block comment"
+                );
+            }),
+            false,
+        )
+        .await?;
+    }
+    {
+        let mut app = AppBuilder::new()
+            .with_file(temp.path(), None)
+            .with_lang_loader(helpers::test_syntax_loader(None))
+            .build()
+            .unwrap();
+        test_key_sequence(
+            &mut app,
+            Some("ggzC<space>C<space>C"),
+            Some(&|app| {
+                let (_view, doc) = current_ref!(&app.editor);
+                assert_eq!(doc.text().to_string(), source);
+            }),
+            false,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folded_line_comment_explicit_and_nested() -> anyhow::Result<()> {
+    let source = "fn outer() {\n    if true {\n        foo();\n    }\n}\n";
+    let temp = tempfile::Builder::new().suffix(".rs").tempfile()?;
+    std::fs::write(temp.path(), source)?;
+    {
+        let mut app = AppBuilder::new()
+            .with_file(temp.path(), None)
+            .with_lang_loader(helpers::test_syntax_loader(None))
+            .build()
+            .unwrap();
+        test_key_sequence(
+            &mut app,
+            Some("ggjzC"),
+            Some(&|app| {
+                let (view, doc) = current_ref!(&app.editor);
+                assert_eq!(doc.text().to_string(), source);
+                let container = doc
+                    .fold_container(view.id)
+                    .expect("fold container must exist");
+                assert!(
+                    container.start_points().iter().any(|s| s.closed),
+                    "expected closed inner fold after ggjzC"
+                );
+            }),
+            false,
+        )
+        .await?;
+    }
+    {
+        let mut app = AppBuilder::new()
+            .with_file(temp.path(), None)
+            .with_lang_loader(helpers::test_syntax_loader(None))
+            .build()
+            .unwrap();
+        test_key_sequence(
+            &mut app,
+            Some("ggjzC<space><A-c>"),
+            Some(&|app| {
+                let (view, doc) = current_ref!(&app.editor);
+                let text = doc.text().to_string();
+                let lines: Vec<&str> = text.lines().collect();
+                assert_eq!(lines.len(), 5, "got {text:?}");
+                assert_eq!(
+                    lines[0], "fn outer() {",
+                    "parent header untouched, got {text:?}"
+                );
+                assert_eq!(lines[4], "}", "parent closer untouched, got {text:?}");
+                for (i, line) in lines.iter().enumerate().take(4).skip(1) {
+                    assert!(
+                        line.trim_start().starts_with("//"),
+                        "inner line {i} must be commented, got {line:?} in {text:?}"
+                    );
+                }
+                assert_eq!(
+                    text, "fn outer() {\n    // if true {\n    //     foo();\n    // }\n}\n",
+                    "inner lines must be commented with correct indent"
+                );
+                let container = doc
+                    .fold_container(view.id)
+                    .expect("fold container must exist");
+                assert!(
+                    container.start_points().iter().any(|s| s.closed),
+                    "fold must stay closed"
+                );
+            }),
+            false,
+        )
+        .await?;
+    }
+    {
+        let mut app = AppBuilder::new()
+            .with_file(temp.path(), None)
+            .with_lang_loader(helpers::test_syntax_loader(None))
+            .build()
+            .unwrap();
+        test_key_sequence(
+            &mut app,
+            Some("ggjzC<space><A-c><space><A-c>"),
+            Some(&|app| {
+                let (_view, doc) = current_ref!(&app.editor);
+                assert_eq!(doc.text().to_string(), source);
+            }),
+            false,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folded_comment_eof_and_unicode() -> anyhow::Result<()> {
+    let source = "fn föö() {\n    let x = \"héllo 🦀\";\n}";
+    let temp = tempfile::Builder::new().suffix(".rs").tempfile()?;
+    std::fs::write(temp.path(), source)?;
+    {
+        let mut app = AppBuilder::new()
+            .with_file(temp.path(), None)
+            .with_lang_loader(helpers::test_syntax_loader(None))
+            .build()
+            .unwrap();
+        test_key_sequence(
+            &mut app,
+            Some("ggzC"),
+            Some(&|app| {
+                let (view, doc) = current_ref!(&app.editor);
+                assert_eq!(doc.text().to_string(), source);
+                let container = doc
+                    .fold_container(view.id)
+                    .expect("fold container must exist");
+                assert!(
+                    container.start_points().iter().any(|s| s.closed),
+                    "expected closed fold at EOF without newline"
+                );
+            }),
+            false,
+        )
+        .await?;
+    }
+    {
+        let mut app = AppBuilder::new()
+            .with_file(temp.path(), None)
+            .with_lang_loader(helpers::test_syntax_loader(None))
+            .build()
+            .unwrap();
+        test_key_sequence(
+            &mut app,
+            Some("ggzC<space>c"),
+            Some(&|app| {
+                let (view, doc) = current_ref!(&app.editor);
+                let text = doc.text().to_string();
+                for (i, line) in text.lines().enumerate().take(3) {
+                    assert!(
+                        line.starts_with("//"),
+                        "unicode line {i} must be commented, got {line:?} in {text:?}"
+                    );
+                }
+                assert_eq!(
+                    text, "// fn föö() {\n//     let x = \"héllo 🦀\";\n// }",
+                    "unicode EOF must roundtrip without trailing newline"
+                );
+                let container = doc
+                    .fold_container(view.id)
+                    .expect("fold container must exist");
+                assert!(
+                    container.start_points().iter().any(|s| s.closed),
+                    "fold must stay closed"
+                );
+            }),
+            false,
+        )
+        .await?;
+    }
+    {
+        let mut app = AppBuilder::new()
+            .with_file(temp.path(), None)
+            .with_lang_loader(helpers::test_syntax_loader(None))
+            .build()
+            .unwrap();
+        test_key_sequence(
+            &mut app,
+            Some("ggzC<space>c<space>c"),
+            Some(&|app| {
+                let (_view, doc) = current_ref!(&app.editor);
+                assert_eq!(doc.text().to_string(), source);
+            }),
+            false,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_fold_does_not_expand_comment() -> anyhow::Result<()> {
+    let source = "fn main() {\n    foo();\n}\n";
+    let temp = tempfile::Builder::new().suffix(".rs").tempfile()?;
+    std::fs::write(temp.path(), source)?;
+    {
+        let mut app = AppBuilder::new()
+            .with_file(temp.path(), None)
+            .with_lang_loader(helpers::test_syntax_loader(None))
+            .build()
+            .unwrap();
+        test_key_sequence(
+            &mut app,
+            Some("gg<space>c"),
+            Some(&|app| {
+                let (view, doc) = current_ref!(&app.editor);
+                assert_eq!(
+                    doc.text().to_string(),
+                    "// fn main() {\n    foo();\n}\n",
+                    "open fold must comment only header"
+                );
+                let container = doc.fold_container(view.id);
+                let any_closed = container
+                    .map(|c| c.start_points().iter().any(|s| s.closed))
+                    .unwrap_or(false);
+                assert!(!any_closed, "no fold should be closed");
+            }),
+            false,
+        )
+        .await?;
+    }
+    {
+        let mut app = AppBuilder::new()
+            .with_file(temp.path(), None)
+            .with_lang_loader(helpers::test_syntax_loader(None))
+            .build()
+            .unwrap();
+        test_key_sequence(
+            &mut app,
+            Some("gg<space>c<space>c"),
+            Some(&|app| {
+                let (_view, doc) = current_ref!(&app.editor);
+                assert_eq!(doc.text().to_string(), source);
+            }),
+            false,
+        )
+        .await?;
+    }
+    Ok(())
+}

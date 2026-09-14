@@ -877,18 +877,30 @@ impl FoldContainer {
 
     /// Replace regions from a fresh folds.scm/indent scan, preserving closed
     /// state by best overlapping range match.
+    ///
+    /// Matching prefers exact target spans, then closest boundaries with a
+    /// same-object bonus, then largest overlap. Each fresh region restores at
+    /// most one old closed fold (one-to-one), so two nested fresh regions on
+    /// the same header cannot both claim the same old inner fold and two old
+    /// closed folds cannot claim the same fresh candidate.
     pub fn recompute(
         &mut self,
         text: RopeSlice,
         new_regions: Vec<(FoldObject, usize, ops::RangeInclusive<usize>)>,
     ) {
-        let old_closed: Vec<(FoldObject, usize, usize)> = self
+        let len_chars = text.len_chars();
+        if len_chars == 0 {
+            *self = Self::new();
+            return;
+        }
+        let last_char = len_chars.saturating_sub(1);
+        let old_closed: Vec<(FoldObject, usize, usize, usize)> = self
             .start_points
             .iter()
             .filter(|s| s.closed)
             .map(|s| {
                 let end = self.end_points[s.link].target;
-                (s.object.clone(), s.target, end)
+                (s.object.clone(), s.header, s.target, end)
             })
             .collect();
 
@@ -902,32 +914,244 @@ impl FoldContainer {
 
         *self = Self::from(text, points);
 
-        // Restore closed flags by best overlap.
-        for (object, old_start, old_end) in old_closed {
-            let mut best: Option<(usize, usize)> = None; // (idx, score)
-            for (i, sfp) in self.start_points.iter().enumerate() {
-                let end = self.end_points[sfp.link].target;
-                let overlap_start = old_start.max(sfp.target);
-                let overlap_end = old_end.min(end);
+        // Restore closed flags by one-to-one best match.
+        //
+        // Only the same header line can restore the same fold. Without this,
+        // a nested inner fold (header line 2) would match the outer's fresh
+        // region (header line 0) via pure target overlap, marking the outer
+        // closed and dropping the inner. Unmatched inners are preserved below
+        // via re-add.
+        let mut matched_old = vec![false; old_closed.len()];
+        let mut used_fresh = vec![false; self.start_points.len()];
+        // (old_idx, fresh_idx, exact, dist, object_same, overlap)
+        let mut candidates: Vec<(usize, usize, bool, usize, bool, usize)> = Vec::new();
+        for (old_idx, (object, old_header, old_start, old_end)) in old_closed.iter().enumerate() {
+            if *old_header >= len_chars || *old_start >= len_chars || *old_end >= len_chars {
+                continue;
+            }
+            let old_header_line = text.char_to_line((*old_header).min(last_char));
+            for (fresh_idx, sfp) in self.start_points.iter().enumerate() {
+                if sfp.header >= len_chars {
+                    continue;
+                }
+                if text.char_to_line(sfp.header.min(last_char)) != old_header_line {
+                    continue;
+                }
+                let fresh_target = sfp.target;
+                let fresh_end = self.end_points[sfp.link].target;
+                let overlap_start = (*old_start).max(fresh_target);
+                let overlap_end = (*old_end).min(fresh_end);
                 if overlap_start > overlap_end {
                     continue;
                 }
-                let mut score = overlap_end - overlap_start + 1;
-                if sfp.object == object {
-                    score = score.saturating_mul(2);
-                }
-                if best.map(|(_, s)| score > s).unwrap_or(true) {
-                    best = Some((i, score));
-                }
+                let overlap = overlap_end - overlap_start + 1;
+                let exact = *old_header == sfp.header
+                    && *old_start == fresh_target
+                    && *old_end == fresh_end;
+                let dist = old_header.abs_diff(sfp.header)
+                    + old_start.abs_diff(fresh_target)
+                    + old_end.abs_diff(fresh_end);
+                let object_same = sfp.object == *object;
+                candidates.push((old_idx, fresh_idx, exact, dist, object_same, overlap));
             }
-            if let Some((idx, _)) = best {
-                self.start_points[idx].closed = true;
+        }
+        // Exact spans first, then closest boundaries, then same object, then
+        // largest overlap. This keeps a same-header nested inner fold mapped
+        // to its exact inner fresh region instead of tying with the outer.
+        candidates.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| b.4.cmp(&a.4))
+                .then_with(|| b.5.cmp(&a.5))
+        });
+        for (old_idx, fresh_idx, _, _, _, _) in candidates {
+            if matched_old[old_idx] || used_fresh[fresh_idx] {
+                continue;
             }
+            self.start_points[fresh_idx].closed = true;
+            matched_old[old_idx] = true;
+            used_fresh[fresh_idx] = true;
+        }
+
+        // Preserve closed folds that have no overlapping fresh region (e.g.,
+        // commenting a function turns its syntax fold into plain comments so
+        // the fresh scan yields nothing there). Without this, toggling line
+        // comments on a folded function would drop the fold and a repeat
+        // toggle would only affect the header line. Disturbed folds were
+        // already removed by `update_by_transaction`, so survivors here are
+        // still valid for the new text; re-add them closed.
+        //
+        // Only preserve regions that are safe with respect to the fresh
+        // regions: disjoint or nested, never crossing (which would violate
+        // container invariants). Validate bounds and ordering as well.
+        let mut to_add = Vec::new();
+        // Fresh ranges for crossing checks (header..=end).
+        let fresh_ranges: Vec<(usize, usize)> = self
+            .start_points
+            .iter()
+            .map(|sfp| (sfp.header, self.end_points[sfp.link].target))
+            .collect();
+        let mut accepted_ranges: Vec<(usize, usize)> = fresh_ranges;
+        let spans = |outer_start: usize, outer_end: usize, inner_start: usize, inner_end: usize| {
+            outer_start <= inner_start && inner_end <= outer_end
+        };
+        for (i, (object, header, old_start, old_end)) in old_closed.iter().enumerate() {
+            if matched_old[i] {
+                continue;
+            }
+            if *header >= len_chars || *old_start >= len_chars || *old_end >= len_chars {
+                continue;
+            }
+            if !(*header < *old_start && *old_start <= *old_end) {
+                continue;
+            }
+            let mut crossing = false;
+            for (r_start, r_end) in &accepted_ranges {
+                // Header-to-end range for crossing: header..=end.
+                let o_start = (*header).min(*old_start);
+                let o_end = *old_end;
+                let overlap_start = o_start.max(*r_start);
+                let overlap_end = o_end.min(*r_end);
+                if overlap_start > overlap_end {
+                    continue;
+                }
+                if spans(o_start, o_end, *r_start, *r_end)
+                    || spans(*r_start, *r_end, o_start, o_end)
+                {
+                    continue;
+                }
+                crossing = true;
+                break;
+            }
+            if crossing {
+                continue;
+            }
+            let target_range = *old_start..=*old_end;
+            to_add.push(Fold::new_points_closed(
+                text,
+                object.clone(),
+                *header,
+                &target_range,
+                true,
+            ));
+            accepted_ranges.push((*header, *old_end));
+        }
+        if !to_add.is_empty() {
+            self.add(text, to_add);
         }
     }
 
+    /// Expand `selection` across closed folds for commenting (Zed-like).
+    ///
+    /// When the selection covers the visible header line of a closed fold,
+    /// hidden body lines are collapsed onto the header and would otherwise be
+    /// missed. Expand through the closed body (and any bridge-adjacent closed
+    /// chain) so hidden lines are commented too. Open folds and the no-fold
+    /// case return the selection unchanged. Direction and primary index are
+    /// preserved. Overlapping expanded ranges are left to merge in the
+    /// comment transaction so a shared prefix is not duplicated.
+    ///
+    /// Cursors inside a closed body are already moved to the header placeholder
+    /// by `throw_range_out_of_folds` during fold changes, so only headers
+    /// within the selection line range need to be considered here.
+    pub fn expand_selection_for_comments(
+        &self,
+        text: RopeSlice,
+        selection: &Selection,
+    ) -> Selection {
+        use smallvec::SmallVec;
+
+        if self.is_empty() || text.len_chars() == 0 {
+            return selection.clone();
+        }
+        if !self.start_points.iter().any(|s| s.closed) {
+            return selection.clone();
+        }
+        let len_chars = text.len_chars();
+        let last_line = text.len_lines().saturating_sub(1);
+
+        let mut new_ranges: SmallVec<[Range; 1]> = SmallVec::with_capacity(selection.len());
+        let mut changed = false;
+
+        for range in selection.ranges() {
+            let (start_line, end_line) = range.line_range(text);
+            let start_line = start_line.min(last_line);
+            let end_line = end_line.min(last_line);
+
+            let mut expanded_end = end_line;
+            let mut start_is_folded_header = false;
+
+            for sfp in &self.start_points {
+                if !sfp.closed {
+                    continue;
+                }
+                if sfp.header >= len_chars {
+                    continue;
+                }
+                let header_line = text.char_to_line(sfp.header);
+                if header_line < start_line || header_line > end_line {
+                    continue;
+                }
+                if header_line == start_line {
+                    start_is_folded_header = true;
+                }
+                let fold = sfp.fold(self);
+                // Skip inverted/empty blocks that would rewind motion.
+                if fold.end.line < fold.start.line || fold.end.char < fold.start.char {
+                    continue;
+                }
+                let (chained_end_line, _, _) = self.chain_adjacent_closed(text, fold);
+                let chained_end_line = chained_end_line.min(last_line);
+                if chained_end_line > expanded_end {
+                    expanded_end = chained_end_line;
+                }
+                let fold_end_line = fold.end.line.min(last_line);
+                if fold_end_line > expanded_end {
+                    expanded_end = fold_end_line;
+                }
+            }
+
+            if expanded_end <= end_line {
+                new_ranges.push(*range);
+                continue;
+            }
+
+            changed = true;
+            let expanded_excl = if expanded_end >= last_line {
+                len_chars
+            } else {
+                text.line_to_char(expanded_end + 1)
+            };
+            let line_start = text.line_to_char(start_line);
+            // For a collapsed cursor (or a partial selection that starts on a
+            // folded header) anchor to the line start so block comments wrap
+            // the full header instead of starting mid-line at the placeholder.
+            let use_line_start = range.is_empty() || start_is_folded_header;
+            let new_from = if use_line_start {
+                line_start.min(range.from())
+            } else {
+                range.from()
+            };
+            let new_to = range.to().max(expanded_excl);
+            let is_forward = range.anchor <= range.head;
+            if is_forward {
+                new_ranges.push(Range::new(new_from, new_to));
+            } else {
+                new_ranges.push(Range::new(new_to, new_from));
+            }
+        }
+
+        if !changed {
+            return selection.clone();
+        }
+        Selection::new(new_ranges, selection.primary_index())
+    }
+
     /// Indent-based fallback fold regions (header = line start, target = indented block).
-    pub fn indent_regions(text: RopeSlice, tab_width: usize) -> Vec<(FoldObject, usize, ops::RangeInclusive<usize>)> {
+    pub fn indent_regions(
+        text: RopeSlice,
+        tab_width: usize,
+    ) -> Vec<(FoldObject, usize, ops::RangeInclusive<usize>)> {
         use crate::chars::char_is_line_ending;
 
         let mut regions = Vec::new();

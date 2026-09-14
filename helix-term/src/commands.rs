@@ -5719,8 +5719,21 @@ fn toggle_comments_impl(cx: &mut Context, comment_transaction: CommentTransactio
         .and_then(|lc| lc.block_comment_tokens.as_ref())
         .map(|tc| &tc[..]);
 
+    // Zed-like commenting of folded content: when the selection covers the
+    // visible header line of a CLOSED fold, hidden body lines are collapsed
+    // onto the header and would otherwise be missed. Expand across closed
+    // folds (including nested folds via the outer body and bridge-adjacent
+    // closed-fold chains) so hidden lines are commented too. Open folds and
+    // the no-fold case return the selection unchanged.
+    let expanded_selection = match doc.fold_container(view.id) {
+        Some(container) => {
+            container.expand_selection_for_comments(doc.text().slice(..), doc.selection(view.id))
+        }
+        None => doc.selection(view.id).clone(),
+    };
+
     let transaction =
-        comment_transaction(line_token, block_tokens, doc.text(), doc.selection(view.id));
+        comment_transaction(line_token, block_tokens, doc.text(), &expanded_selection);
 
     doc.apply(&transaction, view.id);
     exit_select_mode(cx);
