@@ -21,7 +21,7 @@ use unicode_segmentation::{Graphemes, UnicodeSegmentation};
 
 use helix_stdx::rope::{RopeGraphemes, RopeSliceExt};
 
-use crate::graphemes::{Grapheme, GraphemeStr};
+use crate::graphemes::{next_grapheme_boundary, Grapheme, GraphemeStr};
 use crate::syntax::Highlight;
 use crate::text_annotations::TextAnnotations;
 use crate::{Position, RopeSlice};
@@ -171,6 +171,8 @@ impl Default for TextFormat {
 
 #[derive(Debug)]
 pub struct DocumentFormatter<'t> {
+    text: RopeSlice<'t>,
+
     text_fmt: &'t TextFormat,
     annotations: &'t TextAnnotations<'t>,
 
@@ -209,14 +211,23 @@ impl<'t> DocumentFormatter<'t> {
         text: RopeSlice<'t>,
         text_fmt: &'t TextFormat,
         annotations: &'t TextAnnotations,
-        char_idx: usize,
+        mut char_idx: usize,
     ) -> Self {
+        // if `char_idx` is folded restore its value to the starting char of the block
+        if let Some(fold) = annotations
+            .folds
+            .superest_fold_containing(char_idx, |fold| fold.start.char..=fold.end.char)
+        {
+            char_idx = fold.start.char
+        }
+
         // TODO divide long lines into blocks to avoid bad performance for long lines
         let block_line_idx = text.char_to_line(char_idx.min(text.len_chars()));
         let block_char_idx = text.line_to_char(block_line_idx);
         annotations.reset_pos(block_char_idx);
 
         DocumentFormatter {
+            text,
             text_fmt,
             annotations,
             visual_pos: Position { row: 0, col: 0 },
@@ -258,7 +269,27 @@ impl<'t> DocumentFormatter<'t> {
         }
     }
 
-    fn advance_grapheme(&mut self, col: usize, char_pos: usize) -> Option<GraphemeWithSource<'t>> {
+    fn advance_grapheme(
+        &mut self,
+        col: usize,
+        mut char_pos: usize,
+    ) -> Option<GraphemeWithSource<'t>> {
+        // Emit inline annotations (e.g. fold placeholders) before skipping closed folds
+        // so placeholders anchored at the fold start remain visible.
+        if let Some((grapheme, highlight)) = self.next_inline_annotation_grapheme(char_pos) {
+            let grapheme = GraphemeWithSource::new(
+                grapheme.into(),
+                col,
+                self.text_fmt.tab_width,
+                GraphemeSource::VirtualText { highlight },
+            );
+            return Some(grapheme);
+        }
+
+        if let Some(folded_chars) = self.skip_folded_chars(char_pos) {
+            char_pos += folded_chars;
+        }
+
         let (grapheme, source) =
             if let Some((grapheme, highlight)) = self.next_inline_annotation_grapheme(char_pos) {
                 (grapheme.into(), GraphemeSource::VirtualText { highlight })
@@ -288,6 +319,67 @@ impl<'t> DocumentFormatter<'t> {
         let grapheme = GraphemeWithSource::new(grapheme, col, self.text_fmt.tab_width, source);
 
         Some(grapheme)
+    }
+
+    fn skip_folded_chars(&mut self, char_pos: usize) -> Option<usize> {
+        // ExactPage: after props ends on `}) => (`, the next closed fold
+        // (paren/JSX) often starts at the landing char. Keep consuming so L12–22
+        // stay hidden — a single skip left those lines visible while motion
+        // still jumped to L23 via visual positioning inside the next fold.
+        let mut pos = char_pos;
+        let mut total_chars = 0usize;
+        let mut total_lines = 0usize;
+        let mut skipped_any = false;
+
+        loop {
+            let Some(fold) = self
+                .annotations
+                .folds
+                .consume_next(pos, |fold| fold.start.char)
+            else {
+                break;
+            };
+
+            let (end_line, end_char_abs, _) = self
+                .annotations
+                .folds
+                .container()
+                .map(|c| c.chain_adjacent_closed(self.text, fold))
+                .unwrap_or((fold.end.line, fold.end.char, fold.start_idx()));
+
+            // `move_vertically` may pass a line-truncated RopeSlice while fold
+            // annotations still use absolute document char indices. Clamp so
+            // `next_grapheme_boundary` cannot panic (ropey char_to_byte).
+            let end_char = end_char_abs.min(self.text.len_chars().saturating_sub(1));
+            let end = next_grapheme_boundary(self.text, end_char).min(self.text.len_chars());
+            let start = fold.start.char.min(end);
+            let folded_chars = end.saturating_sub(start);
+            let folded_lines = end_line.saturating_sub(fold.start.line).saturating_add(1);
+
+            if folded_chars == 0 && folded_lines == 0 {
+                break;
+            }
+
+            total_chars += folded_chars;
+            total_lines += folded_lines;
+            pos = char_pos + total_chars;
+            skipped_any = true;
+
+            if pos < self.text.len_chars() {
+                self.graphemes = self.text.slice(pos..).graphemes();
+            } else {
+                self.graphemes = RopeSlice::from("").graphemes();
+            }
+            self.annotations.reset_pos(pos);
+        }
+
+        if !skipped_any {
+            return None;
+        }
+
+        self.char_pos += total_chars;
+        self.line_pos += total_lines;
+        Some(total_chars)
     }
 
     /// Move a word to the next visual line

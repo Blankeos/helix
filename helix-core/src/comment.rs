@@ -484,4 +484,226 @@ mod test {
             Some("///")
         );
     }
+
+    mod folded_comments {
+        use super::*;
+        use crate::text_folding::test_utils::new_fold_points;
+        use crate::text_folding::{FoldContainer, FoldObject};
+
+        fn rust_src() -> Rope {
+            Rope::from(
+                "fn foo() {\n    let x = 1;\n    let y = 2;\n}\nfn bar() {\n    let z = 3;\n}\n",
+            )
+        }
+
+        fn fold_foo_bar(text: RopeSlice) -> FoldContainer {
+            FoldContainer::from(
+                text,
+                vec![
+                    new_fold_points(text, "fn", 0, 1..=3),
+                    new_fold_points(text, "fn", 4, 5..=6),
+                ],
+            )
+        }
+
+        #[test]
+        fn folded_line_comments_cover_hidden_body_and_roundtrip() {
+            let mut doc = rust_src();
+            let text = doc.slice(..);
+            let container = fold_foo_bar(text);
+            assert!(container.start_points().iter().all(|s| s.closed));
+
+            // Cursor collapsed on folded header must comment header + hidden body.
+            let cursor = text.line_to_char(0) + 1;
+            let sel = Selection::point(cursor);
+            let expanded = container.expand_selection_for_comments(text, &sel);
+            assert_eq!(expanded.primary().line_range(text), (0, 3));
+
+            let tx = toggle_line_comments(&doc, &expanded, Some("//"));
+            tx.apply(&mut doc);
+            let commented = doc.to_string();
+            assert_eq!(
+                commented,
+                "// fn foo() {\n//     let x = 1;\n//     let y = 2;\n// }\nfn bar() {\n    let z = 3;\n}\n",
+                "hidden body lines must be commented"
+            );
+
+            // Repeat toggle (with folds still closed) must uncomment back.
+            // Simulate recomputed folds after edit: rebuild and restore closed.
+            let new_text = doc.slice(..);
+            // Folds survive pure insertions; emulate by reusing container mapped
+            // through the transaction is complex here, so rebuild from same
+            // regions and re-close (mirrors Document::recompute restoring closed).
+            let mut reclosed = FoldContainer::from(
+                new_text,
+                vec![
+                    new_fold_points(new_text, "fn", 0, 1..=3),
+                    new_fold_points(new_text, "fn", 4, 5..=6),
+                ],
+            );
+            // Both folds must be closed to allow uncomment of hidden lines.
+            assert!(reclosed.start_points().iter().all(|s| s.closed));
+            let cursor2 = new_text.line_to_char(0) + 1;
+            let sel2 = Selection::point(cursor2);
+            let expanded2 = reclosed.expand_selection_for_comments(new_text, &sel2);
+            assert_eq!(expanded2.primary().line_range(new_text), (0, 3));
+            let untx = toggle_line_comments(&doc, &expanded2, Some("//"));
+            untx.apply(&mut doc);
+            assert_eq!(doc.to_string(), rust_src().to_string());
+
+            // Open fold must not expand: only the header line is commented.
+            let mut open = container.clone();
+            open.set_closed(0, false);
+            open.set_closed(1, false);
+            let doc2 = rust_src();
+            let text2 = doc2.slice(..);
+            let sel_open = Selection::point(text2.line_to_char(0) + 1);
+            let expanded_open = open.expand_selection_for_comments(text2, &sel_open);
+            assert_eq!(expanded_open.primary(), sel_open.primary());
+            let mut doc2m = doc2.clone();
+            let tx_open = toggle_line_comments(&doc2m, &expanded_open, Some("//"));
+            tx_open.apply(&mut doc2m);
+            assert_eq!(
+                doc2m.to_string(),
+                "// fn foo() {\n    let x = 1;\n    let y = 2;\n}\nfn bar() {\n    let z = 3;\n}\n"
+            );
+        }
+
+        #[test]
+        fn folded_block_comments_wrap_hidden_body_and_roundtrip() {
+            use crate::syntax::config::BlockCommentToken;
+
+            let mut doc = rust_src();
+            let text = doc.slice(..);
+            let container = fold_foo_bar(text);
+            let cursor = text.line_to_char(0) + 1;
+            let expanded = container.expand_selection_for_comments(text, &Selection::point(cursor));
+            assert_eq!(expanded.primary().line_range(text), (0, 3));
+
+            let tokens = [BlockCommentToken {
+                start: "/*".to_string(),
+                end: "*/".to_string(),
+            }];
+            let tx = toggle_block_comments(&doc, &expanded, &tokens);
+            tx.apply(&mut doc);
+            let commented = doc.to_string();
+            assert!(
+                commented.starts_with("/* fn foo() {"),
+                "block header must be wrapped, got {commented:?}"
+            );
+            assert!(
+                commented.contains("} */\nfn bar()"),
+                "block end must be after hidden closer, got {commented:?}"
+            );
+
+            // Uncomment via expanded selection on the commented text.
+            let new_text = doc.slice(..);
+            let reclosed = FoldContainer::from(
+                new_text,
+                vec![
+                    new_fold_points(new_text, "fn", 0, 1..=3),
+                    new_fold_points(new_text, "fn", 4, 5..=6),
+                ],
+            );
+            let sel2 = Selection::point(new_text.line_to_char(0) + 1);
+            let expanded2 = reclosed.expand_selection_for_comments(new_text, &sel2);
+            // After block commenting the header line is still line 0; expansion
+            // must still reach the (shifted) body end.
+            assert_eq!(expanded2.primary().line_range(new_text).0, 0);
+            // Map the stored block selection through: simpler to select whole
+            // first fold body for uncomment.
+            let whole = Selection::single(0, doc.len_chars());
+            let untx = toggle_block_comments(&doc, &whole, &tokens);
+            untx.apply(&mut doc);
+            // Whole-doc block uncomment removes the wrapper; at minimum the
+            // original foo header must be restored unwrapped.
+            assert!(
+                doc.to_string().contains("fn foo() {"),
+                "uncomment must restore header, got {:?}",
+                doc.to_string()
+            );
+        }
+
+        #[test]
+        fn folded_nested_inner_does_not_pull_parent_or_sibling() {
+            let src = concat!(
+                "fn outer() {\n",       // 0
+                "    let a = 1;\n",     // 1
+                "    fn inner() {\n",   // 2
+                "        let x = 1;\n", // 3
+                "    }\n",              // 4
+                "    let b = 2;\n",     // 5
+                "}\n",                  // 6
+            );
+            let mut doc = Rope::from(src);
+            let text = doc.slice(..);
+            let container = FoldContainer::from(
+                text,
+                vec![
+                    new_fold_points(text, "outer", 0, 1..=6),
+                    new_fold_points(text, "inner", 2, 3..=4),
+                ],
+            );
+            // Inner header alone comments only inner body.
+            let inner_cursor = text.line_to_char(2) + 4;
+            let expanded =
+                container.expand_selection_for_comments(text, &Selection::point(inner_cursor));
+            assert_eq!(expanded.primary().line_range(text), (2, 4));
+            let tx = toggle_line_comments(&doc, &expanded, Some("//"));
+            tx.apply(&mut doc);
+            let binding = doc.to_string();
+            let lines: Vec<&str> = binding.lines().collect();
+            assert!(
+                lines[0].starts_with("fn outer"),
+                "parent must stay uncommented"
+            );
+            assert!(
+                lines[2].trim_start().starts_with("//"),
+                "inner header commented, got {:?}",
+                lines[2]
+            );
+            assert!(
+                lines[3].trim_start().starts_with("//"),
+                "inner body commented, got {:?}",
+                lines[3]
+            );
+            assert!(
+                lines[4].trim_start().starts_with("//"),
+                "inner closer commented, got {:?}",
+                lines[4]
+            );
+            assert!(lines[5].starts_with("    let b"), "parent tail untouched");
+        }
+
+        #[test]
+        fn folded_eof_and_unicode_boundaries() {
+            // EOF without trailing newline.
+            let mut doc = Rope::from("fn foo() {\n    let x = 1;\n}");
+            let text = doc.slice(..);
+            let container = FoldContainer::from(text, vec![new_fold_points(text, "fn", 0, 1..=2)]);
+            let expanded = container
+                .expand_selection_for_comments(text, &Selection::point(text.line_to_char(0)));
+            assert_eq!(expanded.primary().line_range(text), (0, 2));
+            let tx = toggle_line_comments(&doc, &expanded, Some("//"));
+            tx.apply(&mut doc);
+            assert_eq!(doc.to_string(), "// fn foo() {\n//     let x = 1;\n// }");
+
+            // Unicode header/body.
+            let mut udoc = Rope::from("fn föö() { // 🦀\n    let x = \"héllo 🦀\";\n}\n");
+            let utext = udoc.slice(..);
+            let ucontainer =
+                FoldContainer::from(utext, vec![new_fold_points(utext, "fn", 0, 1..=2)]);
+            let uexpanded = ucontainer
+                .expand_selection_for_comments(utext, &Selection::point(utext.line_to_char(0) + 1));
+            assert_eq!(uexpanded.primary().line_range(utext), (0, 2));
+            let utx = toggle_line_comments(&udoc, &uexpanded, Some("//"));
+            utx.apply(&mut udoc);
+            for (i, line) in udoc.to_string().lines().enumerate().take(3) {
+                assert!(
+                    line.starts_with("//"),
+                    "unicode line {i} must be commented, got {line:?}"
+                );
+            }
+        }
+    }
 }

@@ -1,19 +1,18 @@
 use std::{borrow::Cow, cmp::Reverse, iter};
 
-use ropey::iter::Chars;
-
 use crate::{
     char_idx_at_visual_offset,
     chars::{categorize_char, char_is_line_ending, CharCategory},
     doc_formatter::TextFormat,
     graphemes::{
-        next_grapheme_boundary, nth_next_grapheme_boundary, nth_prev_grapheme_boundary,
-        prev_grapheme_boundary,
+        next_folded_grapheme_boundary, next_grapheme_boundary, nth_next_folded_grapheme_boundary,
+        nth_prev_folded_grapheme_boundary, prev_grapheme_boundary,
     },
-    line_ending::rope_is_line_ending,
+    line_ending::{line_end_char_index, rope_is_line_ending},
     position::char_idx_at_visual_block_offset,
     syntax,
     text_annotations::TextAnnotations,
+    text_folding::{ropex::FoldedChars, RopeSliceFoldExt},
     textobject::TextObject,
     tree_sitter::Node,
     visual_offset_from_block, Range, RopeSlice, Selection, Syntax,
@@ -38,14 +37,18 @@ pub fn move_horizontally(
     count: usize,
     behaviour: Movement,
     _: &TextFormat,
-    _: &mut TextAnnotations,
+    annotations: &mut TextAnnotations,
 ) -> Range {
     let pos = range.cursor(slice);
 
     // Compute the new position.
     let new_pos = match dir {
-        Direction::Forward => nth_next_grapheme_boundary(slice, pos, count),
-        Direction::Backward => nth_prev_grapheme_boundary(slice, pos, count),
+        Direction::Forward => {
+            nth_next_folded_grapheme_boundary(slice, &annotations.folds, pos, count)
+        }
+        Direction::Backward => {
+            nth_prev_folded_grapheme_boundary(slice, &annotations.folds, pos, count)
+        }
     };
 
     // Compute the final new range.
@@ -126,15 +129,87 @@ pub fn move_vertically(
     let line_idx = slice.char_to_line(pos);
 
     // Compute the new position.
-    let mut new_line_idx = match dir {
-        Direction::Forward => line_idx.saturating_add(count),
-        Direction::Backward => line_idx.saturating_sub(count),
-    };
+    annotations
+        .folds
+        .reset_pos(line_idx, |fold| fold.start.line);
+    let mut new_line_idx = line_idx;
+    for _ in 0..count {
+        match dir {
+            Direction::Forward => {
+                let prev = new_line_idx;
+                new_line_idx = new_line_idx.saturating_add(1);
+                // Syntax folds keep `start.line` on the visible header line.
+                // `j` from that header must skip the closed body. Also accept a
+                // fold whose start is the line we enter (first-hidden semantics).
+                // Try `prev` first: a later start leaves `current_index` in place
+                // for the `new_line_idx` probe; the reverse order would skip-past
+                // a header fold when probing `new_line_idx`.
+                let fold = annotations
+                    .folds
+                    .consume_next(prev, |fold| fold.start.line)
+                    .or_else(|| {
+                        annotations
+                            .folds
+                            .consume_next(new_line_idx, |fold| fold.start.line)
+                    });
+                if let Some(fold) = fold {
+                    // Never move backward / stay put (that froze `j`).
+                    if fold.end.line >= fold.start.line
+                        && (fold.start.line == prev || fold.start.line == new_line_idx)
+                    {
+                        // Chain through adjacent closed folds (props L11 + JSX L12).
+                        let end_line = annotations
+                            .folds
+                            .container()
+                            .map(|c| c.chain_adjacent_closed(slice, fold).0)
+                            .unwrap_or(fold.end.line);
+                        new_line_idx = end_line.saturating_add(1).max(prev + 1);
+                    } else {
+                        new_line_idx = prev + 1;
+                    }
+                }
+                if new_line_idx <= prev {
+                    new_line_idx = prev + 1;
+                }
+            }
+            Direction::Backward => {
+                let prev = new_line_idx;
+                new_line_idx = new_line_idx.saturating_sub(1);
+                if let Some(fold) = annotations
+                    .folds
+                    .consume_prev(new_line_idx, |fold| fold.end.line)
+                {
+                    // Default: land on the line before the fold body (header).
+                    // If this fold continues a bridge-adjacent chain (ExactPage
+                    // paren after props), jump to the chain-head header instead
+                    // so `k` after a chained `j` isn't stuck in hidden lines.
+                    let start_line = annotations
+                        .folds
+                        .container()
+                        .and_then(|c| {
+                            let pred = c.adjacent_predecessor(slice, fold)?;
+                            let head = c.chain_adjacent_closed_backward(slice, pred);
+                            Some(slice.char_to_line(
+                                head.start.header.min(slice.len_chars().saturating_sub(1)),
+                            ))
+                        })
+                        .unwrap_or_else(|| fold.start.line.saturating_sub(1));
+                    new_line_idx = start_line.min(prev.saturating_sub(1));
+                }
+            }
+        }
+    }
 
+    // Fold annotations keep absolute document indices. Truncating the rope to
+    // the destination line (historical soft-wrap-off optimization) makes
+    // `skip_folded_chars` feed those absolute ends into ropey and panic.
+    // TSX sets `soft-wrap.enable = false`, so arrow-down hits this path.
     let line = if new_line_idx >= slice.len_lines() - 1 {
         // there is no line terminator for the last line
         // so the logic below is not necessary here
         new_line_idx = slice.len_lines() - 1;
+        slice
+    } else if annotations.folds.container().is_some() {
         slice
     } else {
         // char_idx_at_visual_block_offset returns a one-past-the-end index
@@ -165,55 +240,193 @@ pub fn move_vertically(
     new_range
 }
 
-pub fn move_next_word_start(slice: RopeSlice, range: Range, count: usize) -> Range {
-    word_move(slice, range, count, WordMotionTarget::NextWordStart)
+pub fn move_next_word_start(
+    slice: RopeSlice,
+    annotations: &TextAnnotations,
+    range: Range,
+    count: usize,
+) -> Range {
+    word_move(
+        slice,
+        annotations,
+        range,
+        count,
+        WordMotionTarget::NextWordStart,
+    )
 }
 
-pub fn move_next_word_end(slice: RopeSlice, range: Range, count: usize) -> Range {
-    word_move(slice, range, count, WordMotionTarget::NextWordEnd)
+pub fn move_next_word_end(
+    slice: RopeSlice,
+    annotations: &TextAnnotations,
+    range: Range,
+    count: usize,
+) -> Range {
+    word_move(
+        slice,
+        annotations,
+        range,
+        count,
+        WordMotionTarget::NextWordEnd,
+    )
 }
 
-pub fn move_prev_word_start(slice: RopeSlice, range: Range, count: usize) -> Range {
-    word_move(slice, range, count, WordMotionTarget::PrevWordStart)
+pub fn move_prev_word_start(
+    slice: RopeSlice,
+    annotations: &TextAnnotations,
+    range: Range,
+    count: usize,
+) -> Range {
+    word_move(
+        slice,
+        annotations,
+        range,
+        count,
+        WordMotionTarget::PrevWordStart,
+    )
 }
 
-pub fn move_prev_word_end(slice: RopeSlice, range: Range, count: usize) -> Range {
-    word_move(slice, range, count, WordMotionTarget::PrevWordEnd)
+pub fn move_prev_word_end(
+    slice: RopeSlice,
+    annotations: &TextAnnotations,
+    range: Range,
+    count: usize,
+) -> Range {
+    word_move(
+        slice,
+        annotations,
+        range,
+        count,
+        WordMotionTarget::PrevWordEnd,
+    )
 }
 
-pub fn move_next_long_word_start(slice: RopeSlice, range: Range, count: usize) -> Range {
-    word_move(slice, range, count, WordMotionTarget::NextLongWordStart)
+pub fn move_next_long_word_start(
+    slice: RopeSlice,
+    annotations: &TextAnnotations,
+    range: Range,
+    count: usize,
+) -> Range {
+    word_move(
+        slice,
+        annotations,
+        range,
+        count,
+        WordMotionTarget::NextLongWordStart,
+    )
 }
 
-pub fn move_next_long_word_end(slice: RopeSlice, range: Range, count: usize) -> Range {
-    word_move(slice, range, count, WordMotionTarget::NextLongWordEnd)
+pub fn move_next_long_word_end(
+    slice: RopeSlice,
+    annotations: &TextAnnotations,
+    range: Range,
+    count: usize,
+) -> Range {
+    word_move(
+        slice,
+        annotations,
+        range,
+        count,
+        WordMotionTarget::NextLongWordEnd,
+    )
 }
 
-pub fn move_prev_long_word_start(slice: RopeSlice, range: Range, count: usize) -> Range {
-    word_move(slice, range, count, WordMotionTarget::PrevLongWordStart)
+pub fn move_prev_long_word_start(
+    slice: RopeSlice,
+    annotations: &TextAnnotations,
+    range: Range,
+    count: usize,
+) -> Range {
+    word_move(
+        slice,
+        annotations,
+        range,
+        count,
+        WordMotionTarget::PrevLongWordStart,
+    )
 }
 
-pub fn move_prev_long_word_end(slice: RopeSlice, range: Range, count: usize) -> Range {
-    word_move(slice, range, count, WordMotionTarget::PrevLongWordEnd)
+pub fn move_prev_long_word_end(
+    slice: RopeSlice,
+    annotations: &TextAnnotations,
+    range: Range,
+    count: usize,
+) -> Range {
+    word_move(
+        slice,
+        annotations,
+        range,
+        count,
+        WordMotionTarget::PrevLongWordEnd,
+    )
 }
 
-pub fn move_next_sub_word_start(slice: RopeSlice, range: Range, count: usize) -> Range {
-    word_move(slice, range, count, WordMotionTarget::NextSubWordStart)
+pub fn move_next_sub_word_start(
+    slice: RopeSlice,
+    annotations: &TextAnnotations,
+    range: Range,
+    count: usize,
+) -> Range {
+    word_move(
+        slice,
+        annotations,
+        range,
+        count,
+        WordMotionTarget::NextSubWordStart,
+    )
 }
 
-pub fn move_next_sub_word_end(slice: RopeSlice, range: Range, count: usize) -> Range {
-    word_move(slice, range, count, WordMotionTarget::NextSubWordEnd)
+pub fn move_next_sub_word_end(
+    slice: RopeSlice,
+    annotations: &TextAnnotations,
+    range: Range,
+    count: usize,
+) -> Range {
+    word_move(
+        slice,
+        annotations,
+        range,
+        count,
+        WordMotionTarget::NextSubWordEnd,
+    )
 }
 
-pub fn move_prev_sub_word_start(slice: RopeSlice, range: Range, count: usize) -> Range {
-    word_move(slice, range, count, WordMotionTarget::PrevSubWordStart)
+pub fn move_prev_sub_word_start(
+    slice: RopeSlice,
+    annotations: &TextAnnotations,
+    range: Range,
+    count: usize,
+) -> Range {
+    word_move(
+        slice,
+        annotations,
+        range,
+        count,
+        WordMotionTarget::PrevSubWordStart,
+    )
 }
 
-pub fn move_prev_sub_word_end(slice: RopeSlice, range: Range, count: usize) -> Range {
-    word_move(slice, range, count, WordMotionTarget::PrevSubWordEnd)
+pub fn move_prev_sub_word_end(
+    slice: RopeSlice,
+    annotations: &TextAnnotations,
+    range: Range,
+    count: usize,
+) -> Range {
+    word_move(
+        slice,
+        annotations,
+        range,
+        count,
+        WordMotionTarget::PrevSubWordEnd,
+    )
 }
 
-fn word_move(slice: RopeSlice, range: Range, count: usize, target: WordMotionTarget) -> Range {
+fn word_move(
+    slice: RopeSlice,
+    annotations: &TextAnnotations,
+    range: Range,
+    count: usize,
+    target: WordMotionTarget,
+) -> Range {
     let is_prev = matches!(
         target,
         WordMotionTarget::PrevWordStart
@@ -252,7 +465,10 @@ fn word_move(slice: RopeSlice, range: Range, count: usize, target: WordMotionTar
     // Do the main work.
     let mut range = start_range;
     for _ in 0..count {
-        let next_range = slice.chars_at(range.head).range_to_target(target, range);
+        let next_range = slice
+            // two distinct fold annotations are needed, therefore, folds are cloned
+            .folded_chars_at(&annotations.folds.clone(), range.head)
+            .range_to_target(slice, annotations, target, range);
         if range == next_range {
             break;
         }
@@ -261,96 +477,135 @@ fn word_move(slice: RopeSlice, range: Range, count: usize, target: WordMotionTar
     range
 }
 
-pub fn move_prev_paragraph(
-    slice: RopeSlice,
+fn move_paragraph_impl(
+    text: RopeSlice,
+    direction: Direction,
+    annotations: &TextAnnotations,
     range: Range,
     count: usize,
     behavior: Movement,
 ) -> Range {
-    let mut line = range.cursor_line(slice);
-    let first_char = slice.line_to_char(line) == range.cursor(slice);
-    let prev_line_empty = rope_is_line_ending(slice.line(line.saturating_sub(1)));
-    let curr_line_empty = rope_is_line_ending(slice.line(line));
-    let prev_empty_to_line = prev_line_empty && !curr_line_empty;
+    use std::ops::ControlFlow;
 
-    // skip character before paragraph boundary
-    if prev_empty_to_line && !first_char {
-        line += 1;
-    }
-    let mut lines = slice.lines_at(line);
-    lines.reverse();
-    let mut lines = lines.map(rope_is_line_ending).peekable();
-    let mut last_line = line;
-    for _ in 0..count {
-        while lines.next_if(|&e| e).is_some() {
-            line -= 1;
-        }
-        while lines.next_if(|&e| !e).is_some() {
-            line -= 1;
-        }
-        if line == last_line {
-            break;
-        }
-        last_line = line;
-    }
+    let fold_annotations = &annotations.folds;
 
-    let head = slice.line_to_char(line);
-    let anchor = if behavior == Movement::Move {
-        // exclude first character after paragraph boundary
-        if prev_empty_to_line && first_char {
-            range.cursor(slice)
-        } else {
-            range.head
+    let abort = |cursor: usize| -> bool {
+        match direction {
+            Direction::Forward => {
+                next_folded_grapheme_boundary(text, fold_annotations, cursor) == text.len_chars()
+            }
+            Direction::Backward => cursor == 0,
         }
-    } else {
-        range.put_cursor(slice, head, true).anchor
     };
+
+    let line_is_empty = |line: usize| -> bool { rope_is_line_ending(text.line(line)) };
+
+    let target_is_reached = |cursor: usize| -> bool {
+        let cursor_line = text.char_to_line(cursor);
+        match direction {
+            Direction::Forward => {
+                let next_line = text.next_folded_line(fold_annotations, cursor_line);
+                line_is_empty(cursor_line)
+                    && (!line_is_empty(next_line) || next_line == text.len_lines())
+            }
+            Direction::Backward => {
+                let prev_line = text.prev_folded_line(fold_annotations, cursor_line);
+                let line_first_char = text.line_to_char(cursor_line);
+                !line_is_empty(cursor_line) && cursor == line_first_char && line_is_empty(prev_line)
+            }
+        }
+    };
+
+    let move_to_target = |mut cursor: usize| -> ControlFlow<usize, usize> {
+        while !abort(cursor) {
+            let cursor_line = text.char_to_line(cursor);
+
+            cursor = match direction {
+                Direction::Forward => {
+                    let line_end_char = line_end_char_index(&text, cursor_line);
+                    if cursor == line_end_char {
+                        text.line_to_char(text.next_folded_line(fold_annotations, cursor_line))
+                    } else {
+                        line_end_char
+                    }
+                }
+                Direction::Backward => {
+                    let line_first_char = text.line_to_char(cursor_line);
+                    if cursor == line_first_char {
+                        text.line_to_char(text.prev_folded_line(fold_annotations, cursor_line))
+                    } else {
+                        line_first_char
+                    }
+                }
+            };
+
+            if target_is_reached(cursor) {
+                return ControlFlow::Continue(cursor);
+            }
+        }
+        ControlFlow::Break(cursor)
+    };
+
+    let cursor = range.cursor(text);
+    let mut new_cursor = cursor;
+    for _ in 0..count {
+        match move_to_target(new_cursor) {
+            ControlFlow::Continue(r) => new_cursor = r,
+            ControlFlow::Break(r) => {
+                new_cursor = r;
+                break;
+            }
+        }
+    }
+
+    let head = match direction {
+        Direction::Forward => next_grapheme_boundary(text, new_cursor),
+        Direction::Backward => new_cursor,
+    };
+
+    let anchor = match behavior {
+        Movement::Extend => range.put_cursor(text, head, true).anchor,
+        Movement::Move => match (direction, target_is_reached(cursor)) {
+            (Direction::Forward, true) | (Direction::Backward, false) => range.head,
+            (Direction::Forward, false) | (Direction::Backward, true) => cursor,
+        },
+    };
+
     Range::new(anchor, head)
+}
+
+pub fn move_prev_paragraph(
+    slice: RopeSlice,
+    annotations: &TextAnnotations,
+    range: Range,
+    count: usize,
+    behavior: Movement,
+) -> Range {
+    move_paragraph_impl(
+        slice,
+        Direction::Backward,
+        annotations,
+        range,
+        count,
+        behavior,
+    )
 }
 
 pub fn move_next_paragraph(
     slice: RopeSlice,
+    annotations: &TextAnnotations,
     range: Range,
     count: usize,
     behavior: Movement,
 ) -> Range {
-    let mut line = range.cursor_line(slice);
-    let last_char =
-        prev_grapheme_boundary(slice, slice.line_to_char(line + 1)) == range.cursor(slice);
-    let curr_line_empty = rope_is_line_ending(slice.line(line));
-    let next_line_empty =
-        rope_is_line_ending(slice.line(slice.len_lines().saturating_sub(1).min(line + 1)));
-    let curr_empty_to_line = curr_line_empty && !next_line_empty;
-
-    // skip character after paragraph boundary
-    if curr_empty_to_line && last_char {
-        line += 1;
-    }
-    let mut lines = slice.lines_at(line).map(rope_is_line_ending).peekable();
-    let mut last_line = line;
-    for _ in 0..count {
-        while lines.next_if(|&e| !e).is_some() {
-            line += 1;
-        }
-        while lines.next_if(|&e| e).is_some() {
-            line += 1;
-        }
-        if line == last_line {
-            break;
-        }
-        last_line = line;
-    }
-    let head = slice.line_to_char(line);
-    let anchor = if behavior == Movement::Move {
-        if curr_empty_to_line && last_char {
-            range.head
-        } else {
-            range.cursor(slice)
-        }
-    } else {
-        range.put_cursor(slice, head, true).anchor
-    };
-    Range::new(anchor, head)
+    move_paragraph_impl(
+        slice,
+        Direction::Forward,
+        annotations,
+        range,
+        count,
+        behavior,
+    )
 }
 
 // ---- util ------------
@@ -410,14 +665,28 @@ pub enum WordMotionTarget {
 }
 
 pub trait CharHelpers {
-    fn range_to_target(&mut self, target: WordMotionTarget, origin: Range) -> Range;
+    fn range_to_target(
+        &mut self,
+        text: RopeSlice,
+        annotations: &TextAnnotations,
+        target: WordMotionTarget,
+        origin: Range,
+    ) -> Range;
 }
 
-impl CharHelpers for Chars<'_> {
+impl CharHelpers for FoldedChars<'_> {
     /// Note: this only changes the anchor of the range if the head is effectively
     /// starting on a boundary (either directly or after skipping newline characters).
     /// Any other changes to the anchor should be handled by the calling code.
-    fn range_to_target(&mut self, target: WordMotionTarget, origin: Range) -> Range {
+    fn range_to_target(
+        &mut self,
+        text: RopeSlice,
+        annotations: &TextAnnotations,
+        target: WordMotionTarget,
+        origin: Range,
+    ) -> Range {
+        let fold_annotations = &annotations.folds;
+
         let is_prev = matches!(
             target,
             WordMotionTarget::PrevWordStart
@@ -435,9 +704,27 @@ impl CharHelpers for Chars<'_> {
 
         // Function to advance index in the appropriate motion direction.
         let advance: &dyn Fn(&mut usize) = if is_prev {
-            &|idx| *idx = idx.saturating_sub(1)
+            &|idx| {
+                fold_annotations.reset_pos(*idx, |fold| fold.end.char);
+                if let Some(fold) = fold_annotations.consume_prev(*idx, |fold| fold.end.char) {
+                    *idx = prev_grapheme_boundary(text, fold.start.char);
+                }
+                *idx = idx.saturating_sub(1);
+                if let Some(fold) = fold_annotations.consume_prev(*idx, |fold| fold.end.char) {
+                    *idx = prev_grapheme_boundary(text, fold.start.char);
+                }
+            }
         } else {
-            &|idx| *idx += 1
+            &|idx| {
+                fold_annotations.reset_pos(*idx, |fold| fold.start.char);
+                if let Some(fold) = fold_annotations.consume_next(*idx, |fold| fold.start.char) {
+                    *idx = next_grapheme_boundary(text, fold.end.char);
+                }
+                *idx += 1;
+                if let Some(fold) = fold_annotations.consume_next(*idx, |fold| fold.start.char) {
+                    *idx = next_grapheme_boundary(text, fold.end.char);
+                }
+            }
         };
 
         // Initialize state variables.
@@ -485,6 +772,14 @@ impl CharHelpers for Chars<'_> {
             self.reverse();
         }
 
+        // ensure the anchor is not folded
+        if let Some(fold) = fold_annotations
+            .superest_fold_containing(anchor, |fold| fold.start.char..=fold.end.char)
+        {
+            if !is_prev {
+                anchor = next_grapheme_boundary(text, fold.end.char);
+            }
+        };
         Range::new(anchor, head)
     }
 }
@@ -979,19 +1274,34 @@ mod test {
     #[test]
     #[should_panic]
     fn nonsensical_ranges_panic_on_forward_movement_attempt_in_debug_mode() {
-        move_next_word_start(Rope::from("Sample").slice(..), Range::point(99999999), 1);
+        move_next_word_start(
+            Rope::from("Sample").slice(..),
+            &TextAnnotations::default(),
+            Range::point(99999999),
+            1,
+        );
     }
 
     #[test]
     #[should_panic]
     fn nonsensical_ranges_panic_on_forward_to_end_movement_attempt_in_debug_mode() {
-        move_next_word_end(Rope::from("Sample").slice(..), Range::point(99999999), 1);
+        move_next_word_end(
+            Rope::from("Sample").slice(..),
+            &TextAnnotations::default(),
+            Range::point(99999999),
+            1,
+        );
     }
 
     #[test]
     #[should_panic]
     fn nonsensical_ranges_panic_on_backwards_movement_attempt_in_debug_mode() {
-        move_prev_word_start(Rope::from("Sample").slice(..), Range::point(99999999), 1);
+        move_prev_word_start(
+            Rope::from("Sample").slice(..),
+            &TextAnnotations::default(),
+            Range::point(99999999),
+            1,
+        );
     }
 
     #[test]
@@ -1074,7 +1384,12 @@ mod test {
 
         for (sample, scenario) in tests {
             for (count, begin, expected_end) in scenario.into_iter() {
-                let range = move_next_word_start(Rope::from(sample).slice(..), begin, count);
+                let range = move_next_word_start(
+                    Rope::from(sample).slice(..),
+                    &TextAnnotations::default(),
+                    begin,
+                    count,
+                );
                 assert_eq!(range, expected_end, "Case failed: [{}]", sample);
             }
         }
@@ -1160,7 +1475,12 @@ mod test {
 
         for (sample, scenario) in tests {
             for (count, begin, expected_end) in scenario.into_iter() {
-                let range = move_next_sub_word_start(Rope::from(sample).slice(..), begin, count);
+                let range = move_next_sub_word_start(
+                    Rope::from(sample).slice(..),
+                    &TextAnnotations::default(),
+                    begin,
+                    count,
+                );
                 assert_eq!(range, expected_end, "Case failed: [{}]", sample);
             }
         }
@@ -1246,7 +1566,12 @@ mod test {
 
         for (sample, scenario) in tests {
             for (count, begin, expected_end) in scenario.into_iter() {
-                let range = move_next_sub_word_end(Rope::from(sample).slice(..), begin, count);
+                let range = move_next_sub_word_end(
+                    Rope::from(sample).slice(..),
+                    &TextAnnotations::default(),
+                    begin,
+                    count,
+                );
                 assert_eq!(range, expected_end, "Case failed: [{}]", sample);
             }
         }
@@ -1330,7 +1655,12 @@ mod test {
 
         for (sample, scenario) in tests {
             for (count, begin, expected_end) in scenario.into_iter() {
-                let range = move_next_long_word_start(Rope::from(sample).slice(..), begin, count);
+                let range = move_next_long_word_start(
+                    Rope::from(sample).slice(..),
+                    &TextAnnotations::default(),
+                    begin,
+                    count,
+                );
                 assert_eq!(range, expected_end, "Case failed: [{}]", sample);
             }
         }
@@ -1415,7 +1745,12 @@ mod test {
 
         for (sample, scenario) in tests {
             for (count, begin, expected_end) in scenario.into_iter() {
-                let range = move_prev_word_start(Rope::from(sample).slice(..), begin, count);
+                let range = move_prev_word_start(
+                    Rope::from(sample).slice(..),
+                    &TextAnnotations::default(),
+                    begin,
+                    count,
+                );
                 assert_eq!(range, expected_end, "Case failed: [{}]", sample);
             }
         }
@@ -1501,7 +1836,12 @@ mod test {
 
         for (sample, scenario) in tests {
             for (count, begin, expected_end) in scenario.into_iter() {
-                let range = move_prev_sub_word_start(Rope::from(sample).slice(..), begin, count);
+                let range = move_prev_sub_word_start(
+                    Rope::from(sample).slice(..),
+                    &TextAnnotations::default(),
+                    begin,
+                    count,
+                );
                 assert_eq!(range, expected_end, "Case failed: [{}]", sample);
             }
         }
@@ -1598,7 +1938,12 @@ mod test {
 
         for (sample, scenario) in tests {
             for (count, begin, expected_end) in scenario.into_iter() {
-                let range = move_prev_long_word_start(Rope::from(sample).slice(..), begin, count);
+                let range = move_prev_long_word_start(
+                    Rope::from(sample).slice(..),
+                    &TextAnnotations::default(),
+                    begin,
+                    count,
+                );
                 assert_eq!(range, expected_end, "Case failed: [{}]", sample);
             }
         }
@@ -1682,7 +2027,12 @@ mod test {
 
         for (sample, scenario) in tests {
             for (count, begin, expected_end) in scenario.into_iter() {
-                let range = move_next_word_end(Rope::from(sample).slice(..), begin, count);
+                let range = move_next_word_end(
+                    Rope::from(sample).slice(..),
+                    &TextAnnotations::default(),
+                    begin,
+                    count,
+                );
                 assert_eq!(range, expected_end, "Case failed: [{}]", sample);
             }
         }
@@ -1764,7 +2114,12 @@ mod test {
 
         for (sample, scenario) in tests {
             for (count, begin, expected_end) in scenario.into_iter() {
-                let range = move_prev_word_end(Rope::from(sample).slice(..), begin, count);
+                let range = move_prev_word_end(
+                    Rope::from(sample).slice(..),
+                    &TextAnnotations::default(),
+                    begin,
+                    count,
+                );
                 assert_eq!(range, expected_end, "Case failed: [{}]", sample);
             }
         }
@@ -1850,7 +2205,12 @@ mod test {
 
         for (sample, scenario) in tests {
             for (count, begin, expected_end) in scenario.into_iter() {
-                let range = move_prev_sub_word_end(Rope::from(sample).slice(..), begin, count);
+                let range = move_prev_sub_word_end(
+                    Rope::from(sample).slice(..),
+                    &TextAnnotations::default(),
+                    begin,
+                    count,
+                );
                 assert_eq!(range, expected_end, "Case failed: [{}]", sample);
             }
         }
@@ -1932,7 +2292,12 @@ mod test {
 
         for (sample, scenario) in tests {
             for (count, begin, expected_end) in scenario.into_iter() {
-                let range = move_next_long_word_end(Rope::from(sample).slice(..), begin, count);
+                let range = move_next_long_word_end(
+                    Rope::from(sample).slice(..),
+                    &TextAnnotations::default(),
+                    begin,
+                    count,
+                );
                 assert_eq!(range, expected_end, "Case failed: [{}]", sample);
             }
         }
@@ -2026,7 +2391,12 @@ mod test {
 
         for (sample, scenario) in tests {
             for (count, begin, expected_end) in scenario.into_iter() {
-                let range = move_prev_long_word_end(Rope::from(sample).slice(..), begin, count);
+                let range = move_prev_long_word_end(
+                    Rope::from(sample).slice(..),
+                    &TextAnnotations::default(),
+                    begin,
+                    count,
+                );
                 assert_eq!(range, expected_end, "Case failed: [{}]", sample);
             }
         }
@@ -2059,8 +2429,15 @@ mod test {
         for (before, expected) in tests {
             let (s, selection) = crate::test::print(before);
             let text = Rope::from(s.as_str());
-            let selection =
-                selection.transform(|r| move_prev_paragraph(text.slice(..), r, 1, Movement::Move));
+            let selection = selection.transform(|r| {
+                move_prev_paragraph(
+                    text.slice(..),
+                    &TextAnnotations::default(),
+                    r,
+                    1,
+                    Movement::Move,
+                )
+            });
             let actual = crate::test::plain(s.as_ref(), &selection);
             assert_eq!(actual, expected, "\nbefore: `{:?}`", before);
         }
@@ -2082,8 +2459,15 @@ mod test {
         for (before, expected) in tests {
             let (s, selection) = crate::test::print(before);
             let text = Rope::from(s.as_str());
-            let selection =
-                selection.transform(|r| move_prev_paragraph(text.slice(..), r, 2, Movement::Move));
+            let selection = selection.transform(|r| {
+                move_prev_paragraph(
+                    text.slice(..),
+                    &TextAnnotations::default(),
+                    r,
+                    2,
+                    Movement::Move,
+                )
+            });
             let actual = crate::test::plain(s.as_ref(), &selection);
             assert_eq!(actual, expected, "\nbefore: `{:?}`", before);
         }
@@ -2105,8 +2489,15 @@ mod test {
         for (before, expected) in tests {
             let (s, selection) = crate::test::print(before);
             let text = Rope::from(s.as_str());
-            let selection = selection
-                .transform(|r| move_prev_paragraph(text.slice(..), r, 1, Movement::Extend));
+            let selection = selection.transform(|r| {
+                move_prev_paragraph(
+                    text.slice(..),
+                    &TextAnnotations::default(),
+                    r,
+                    1,
+                    Movement::Extend,
+                )
+            });
             let actual = crate::test::plain(s.as_ref(), &selection);
             assert_eq!(actual, expected, "\nbefore: `{:?}`", before);
         }
@@ -2147,8 +2538,15 @@ mod test {
         for (before, expected) in tests {
             let (s, selection) = crate::test::print(before);
             let text = Rope::from(s.as_str());
-            let selection =
-                selection.transform(|r| move_next_paragraph(text.slice(..), r, 1, Movement::Move));
+            let selection = selection.transform(|r| {
+                move_next_paragraph(
+                    text.slice(..),
+                    &TextAnnotations::default(),
+                    r,
+                    1,
+                    Movement::Move,
+                )
+            });
             let actual = crate::test::plain(s.as_ref(), &selection);
             assert_eq!(actual, expected, "\nbefore: `{:?}`", before);
         }
@@ -2170,8 +2568,15 @@ mod test {
         for (before, expected) in tests {
             let (s, selection) = crate::test::print(before);
             let text = Rope::from(s.as_str());
-            let selection =
-                selection.transform(|r| move_next_paragraph(text.slice(..), r, 2, Movement::Move));
+            let selection = selection.transform(|r| {
+                move_next_paragraph(
+                    text.slice(..),
+                    &TextAnnotations::default(),
+                    r,
+                    2,
+                    Movement::Move,
+                )
+            });
             let actual = crate::test::plain(s.as_ref(), &selection);
             assert_eq!(actual, expected, "\nbefore: `{:?}`", before);
         }
@@ -2193,10 +2598,402 @@ mod test {
         for (before, expected) in tests {
             let (s, selection) = crate::test::print(before);
             let text = Rope::from(s.as_str());
-            let selection = selection
-                .transform(|r| move_next_paragraph(text.slice(..), r, 1, Movement::Extend));
+            let selection = selection.transform(|r| {
+                move_next_paragraph(
+                    text.slice(..),
+                    &TextAnnotations::default(),
+                    r,
+                    1,
+                    Movement::Extend,
+                )
+            });
             let actual = crate::test::plain(s.as_ref(), &selection);
             assert_eq!(actual, expected, "\nbefore: `{:?}`", before);
+        }
+    }
+
+    mod with_folds {
+        use super::super::*;
+
+        use helix_stdx::rope::RopeSliceExt;
+
+        use crate::text_folding::FoldContainer;
+        use crate::{Position, Range};
+
+        use crate::text_folding::test_utils as utils;
+        use utils::{FOLDED_TEXT_SAMPLE, TEXT_SAMPLE};
+
+        fn unfold_position(
+            text: RopeSlice,
+            annotations: &TextAnnotations,
+            position: Position,
+        ) -> Position {
+            Position {
+                row: text.nth_next_folded_line(&annotations.folds, 0, position.row),
+                col: position.col,
+            }
+        }
+
+        fn range_from_position(text: RopeSlice, position: Position) -> Range {
+            Range::point(
+                text.line_to_char(position.row)
+                    + text
+                        .line(position.row)
+                        .graphemes()
+                        .take(position.col)
+                        .fold(0, |acc, g| acc + g.len_chars()),
+            )
+        }
+
+        fn position_from_range(text: RopeSlice, range: Range) -> Position {
+            let cursor = range.cursor(text);
+            let line = text.char_to_line(cursor);
+            Position {
+                row: line,
+                col: cursor - text.line_to_char(line),
+            }
+        }
+
+        #[test]
+        fn test_move_horizontally() {
+            let container = &FoldContainer::from(*TEXT_SAMPLE, utils::fold_points());
+
+            let default_annotations = &mut TextAnnotations::default();
+            let annotations = &mut TextAnnotations::default();
+            annotations.add_folds(container);
+
+            for (line, col, dir) in (0..FOLDED_TEXT_SAMPLE.len_lines()).flat_map(|line| {
+                let last_grapheme = FOLDED_TEXT_SAMPLE.line(line).graphemes().count() - 1;
+                [
+                    (line, last_grapheme, Direction::Forward),
+                    (line, 0, Direction::Backward),
+                ]
+            }) {
+                let folded_position = Position::new(line, col);
+                let position = unfold_position(*TEXT_SAMPLE, annotations, folded_position);
+
+                let folded_range = range_from_position(*FOLDED_TEXT_SAMPLE, folded_position);
+                let range = range_from_position(*TEXT_SAMPLE, position);
+
+                let folded_expected = position_from_range(
+                    *FOLDED_TEXT_SAMPLE,
+                    move_horizontally(
+                        *FOLDED_TEXT_SAMPLE,
+                        folded_range,
+                        dir,
+                        1,
+                        Movement::Move,
+                        &TextFormat::default(),
+                        default_annotations,
+                    ),
+                );
+                let expected = unfold_position(*TEXT_SAMPLE, annotations, folded_expected);
+                let result = position_from_range(
+                    *TEXT_SAMPLE,
+                    move_horizontally(
+                        *TEXT_SAMPLE,
+                        range,
+                        dir,
+                        1,
+                        Movement::Move,
+                        &TextFormat::default(),
+                        annotations,
+                    ),
+                );
+
+                assert_eq!(
+                    result, expected,
+                    "\n\
+                    \tfolded_position = {folded_position:?}\n\
+                    \tposition = {position:?}\n\
+                    \tdir = {dir:?}\n\
+                    \tfolded_expected = {folded_expected:?}\n",
+                )
+            }
+        }
+
+        #[test]
+        fn test_move_vertically() {
+            let container = FoldContainer::from(*TEXT_SAMPLE, utils::fold_points());
+
+            let default_annotations = &mut TextAnnotations::default();
+            let annotations = &mut TextAnnotations::default();
+            annotations.add_folds(&container);
+
+            for (line, dir) in (0..FOLDED_TEXT_SAMPLE.len_lines())
+                .flat_map(|line| [(line, Direction::Forward), (line, Direction::Backward)])
+            {
+                let folded_position = Position::new(line, 0);
+                let position = unfold_position(*TEXT_SAMPLE, annotations, folded_position);
+
+                let folded_range = range_from_position(*FOLDED_TEXT_SAMPLE, folded_position);
+                let range = range_from_position(*TEXT_SAMPLE, position);
+
+                let folded_expected = position_from_range(
+                    *FOLDED_TEXT_SAMPLE,
+                    move_vertically(
+                        *FOLDED_TEXT_SAMPLE,
+                        folded_range,
+                        dir,
+                        1,
+                        Movement::Move,
+                        &TextFormat::default(),
+                        default_annotations,
+                    ),
+                );
+                let expected = unfold_position(*TEXT_SAMPLE, annotations, folded_expected);
+                let result = position_from_range(
+                    *TEXT_SAMPLE,
+                    move_vertically(
+                        *TEXT_SAMPLE,
+                        range,
+                        dir,
+                        1,
+                        Movement::Move,
+                        &TextFormat::default(),
+                        annotations,
+                    ),
+                );
+
+                assert_eq!(
+                    result, expected,
+                    "\n\
+                    \tfolded_position = {folded_position:?}\n\
+                    \tposition = {position:?}\n\
+                    \tdir = {dir:?}\n\
+                    \tfolded_expected = {folded_expected:?}\n",
+                )
+            }
+        }
+
+        #[test]
+        fn test_move_vertically_visual() {
+            let container = FoldContainer::from(*TEXT_SAMPLE, utils::fold_points());
+
+            let default_annotations = &mut TextAnnotations::default();
+            let annotations = &mut TextAnnotations::default();
+            annotations.add_folds(&container);
+
+            let text_format = &mut TextFormat::default();
+            text_format.soft_wrap = true;
+            text_format.viewport_width = 7;
+
+            for (line, dir) in (0..FOLDED_TEXT_SAMPLE.len_lines())
+                .flat_map(|line| [(line, Direction::Forward), (line, Direction::Backward)])
+            {
+                let folded_position = Position::new(line, 0);
+                let position = unfold_position(*TEXT_SAMPLE, annotations, folded_position);
+
+                let folded_range = range_from_position(*FOLDED_TEXT_SAMPLE, folded_position);
+                let range = range_from_position(*TEXT_SAMPLE, position);
+
+                let folded_expected = position_from_range(
+                    *FOLDED_TEXT_SAMPLE,
+                    move_vertically_visual(
+                        *FOLDED_TEXT_SAMPLE,
+                        folded_range,
+                        dir,
+                        1,
+                        Movement::Move,
+                        text_format,
+                        default_annotations,
+                    ),
+                );
+                let expected = unfold_position(*TEXT_SAMPLE, annotations, folded_expected);
+                let result = position_from_range(
+                    *TEXT_SAMPLE,
+                    move_vertically_visual(
+                        *TEXT_SAMPLE,
+                        range,
+                        dir,
+                        1,
+                        Movement::Move,
+                        text_format,
+                        annotations,
+                    ),
+                );
+
+                assert_eq!(
+                    result, expected,
+                    "\n\
+                    \tfolded_position = {folded_position:?}\n\
+                    \tposition = {position:?}\n\
+                    \tdir = {dir:?}\n\
+                    \tfolded_expected = {folded_expected:?}\n",
+                )
+            }
+        }
+
+        #[test]
+        fn test_word_move() {
+            let container = &FoldContainer::from(*TEXT_SAMPLE, utils::fold_points());
+
+            let default_annotations = &mut TextAnnotations::default();
+            let annotations = &mut TextAnnotations::default();
+            annotations.add_folds(container);
+
+            for (line, col, target) in (0..FOLDED_TEXT_SAMPLE.len_lines()).flat_map(|line| {
+                let last_grapheme = FOLDED_TEXT_SAMPLE.line(line).graphemes().count() - 1;
+                [
+                    (line, last_grapheme, WordMotionTarget::NextWordStart),
+                    (line, 0, WordMotionTarget::PrevWordStart),
+                ]
+            }) {
+                let folded_position = Position::new(line, col);
+                let position = unfold_position(*TEXT_SAMPLE, annotations, folded_position);
+
+                let folded_range = range_from_position(*FOLDED_TEXT_SAMPLE, folded_position);
+                let range = range_from_position(*TEXT_SAMPLE, position);
+
+                let folded_expected = position_from_range(
+                    *FOLDED_TEXT_SAMPLE,
+                    word_move(
+                        *FOLDED_TEXT_SAMPLE,
+                        default_annotations,
+                        folded_range,
+                        1,
+                        target,
+                    ),
+                );
+                let expected = unfold_position(*TEXT_SAMPLE, annotations, folded_expected);
+                let result = position_from_range(
+                    *TEXT_SAMPLE,
+                    word_move(*TEXT_SAMPLE, annotations, range, 1, target),
+                );
+
+                assert_eq!(
+                    result, expected,
+                    "\n\
+                    \tfolded_position = {folded_position:?}\n\
+                    \tposition = {position:?}\n\
+                    \ttarget = {target:?}\n\
+                    \tfolded_expected = {folded_expected:?}\n",
+                )
+            }
+        }
+
+        #[test]
+        fn test_move_paragraph() {
+            let container = &FoldContainer::from(*TEXT_SAMPLE, utils::fold_points());
+
+            let default_annotations = &mut TextAnnotations::default();
+            let annotations = &mut TextAnnotations::default();
+            annotations.add_folds(container);
+
+            for (line, col, dir) in (0..FOLDED_TEXT_SAMPLE.len_lines()).flat_map(|line| {
+                let last_grapheme = FOLDED_TEXT_SAMPLE.line(line).graphemes().count() - 1;
+                [
+                    (line, last_grapheme, Direction::Forward),
+                    (line, 0, Direction::Backward),
+                ]
+            }) {
+                let folded_position = Position::new(line, col);
+                let position = unfold_position(*TEXT_SAMPLE, annotations, folded_position);
+
+                let folded_range = range_from_position(*FOLDED_TEXT_SAMPLE, folded_position);
+                let range = range_from_position(*TEXT_SAMPLE, position);
+
+                let folded_expected = position_from_range(
+                    *FOLDED_TEXT_SAMPLE,
+                    move_paragraph_impl(
+                        *FOLDED_TEXT_SAMPLE,
+                        dir,
+                        default_annotations,
+                        folded_range,
+                        1,
+                        Movement::Move,
+                    ),
+                );
+                let expected = unfold_position(*TEXT_SAMPLE, annotations, folded_expected);
+                let result = position_from_range(
+                    *TEXT_SAMPLE,
+                    move_paragraph_impl(*TEXT_SAMPLE, dir, annotations, range, 1, Movement::Move),
+                );
+
+                assert_eq!(
+                    result, expected,
+                    "\n\
+                    \tfolded_position = {folded_position:?}\n\
+                    \tposition = {position:?}\n\
+                    \tdir = {dir:?}\n\
+                    \tfolded_expected = {folded_expected:?}\n",
+                )
+            }
+        }
+
+        /// Regression: TSX forces soft-wrap off, so `move_vertically` used to
+        /// truncate the RopeSlice to the destination line while fold annotations
+        /// still carried absolute document char indices. Nested closed folds
+        /// (ErrorDisplay attrs + arrow-fn body) then panicked in ropey:
+        /// `Char index out of bounds: char index 897, Rope/RopeSlice char length 452`.
+        #[test]
+        fn move_vertically_softwrap_off_nested_closed_folds_no_panic() {
+            // Mirrors ../quarta/src/pages/_error/+Page.tsx ErrorDisplay region.
+            let text = ropey::Rope::from(
+                "function ErrorDisplay(props: Props) {\n\
+                 \tconst [shown, setShown] = React.useState(dev);\n\
+                 \treturn (\n\
+                 \t\t<div className=\"...\">\n\
+                 \t\t\t{shown ? (\n\
+                 \t\t\t\t<div className=\"...\">\n\
+                 \t\t\t\t\t{props.error.stack.split(\"\\n\").map((line, i) => (\n\
+                 \t\t\t\t\t\t<code key={i}>{line}</code>\n\
+                 \t\t\t\t\t))}\n\
+                 \t\t\t\t</div>\n\
+                 \t\t\t) : null}\n\
+                 \t\t</div>\n\
+                 \t);\n\
+                 }\n",
+            );
+            let slice = text.slice(..);
+
+            // Outer fold on the JSX element header; nested fold on the map arrow-fn.
+            // Both closed like: za on nested (L11), then za on outer (L8).
+            let outer_header_line = 3usize;
+            let outer_target = 3..=11usize;
+            let nested_header_line = 6usize;
+            let nested_target = 6..=8usize;
+
+            let container = FoldContainer::from(
+                slice,
+                vec![
+                    utils::new_fold_points(slice, "jsx", outer_header_line, outer_target.clone()),
+                    utils::new_fold_points(slice, "paren", nested_header_line, nested_target),
+                ],
+            );
+
+            let annotations = &mut TextAnnotations::default();
+            annotations.add_folds(&container);
+
+            // Cursor on outer fold header; soft-wrap off (TSX default).
+            let cursor = slice.line_to_char(outer_header_line)
+                + slice
+                    .line(outer_header_line)
+                    .first_non_whitespace_char()
+                    .unwrap_or(0);
+            let range = Range::point(cursor);
+            let text_fmt = TextFormat {
+                soft_wrap: false,
+                ..TextFormat::default()
+            };
+
+            let moved = move_vertically(
+                slice,
+                range,
+                Direction::Forward,
+                1,
+                Movement::Move,
+                &text_fmt,
+                annotations,
+            );
+
+            let outer_end_line_end = slice.line_to_char(outer_target.end().saturating_add(1));
+            // Must skip the whole closed body, not walk into truncated lines / panic.
+            assert!(
+                moved.head >= outer_end_line_end,
+                "expected j from closed fold header to land past fold body (char {outer_end_line_end}), got {}",
+                moved.head
+            );
         }
     }
 }

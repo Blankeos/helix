@@ -26,7 +26,10 @@ use helix_core::{
     comment,
     doc_formatter::TextFormat,
     encoding, find_workspace,
-    graphemes::{self, next_grapheme_boundary},
+    graphemes::{
+        self, next_folded_grapheme_boundary, next_grapheme_boundary, prev_folded_grapheme_boundary,
+        prev_grapheme_boundary,
+    },
     history::UndoKind,
     increment,
     indent::{self, IndentStyle},
@@ -35,10 +38,11 @@ use helix_core::{
     movement::{self, move_vertically_visual, Direction},
     object, pos_at_coords,
     regex::{self, Regex},
-    search::{self},
+    search::{self, GraphemeMatcher},
     selection, surround,
     syntax::config::{BlockCommentToken, LanguageServerFeature},
     text_annotations::{Overlay, TextAnnotations},
+    text_folding::RopeSliceFoldExt,
     textobject,
     unicode::width::UnicodeWidthChar,
     visual_offset_from_block, Deletion, LineEnding, Position, Range, Rope, RopeReader, RopeSlice,
@@ -616,6 +620,22 @@ impl MappableCommand {
         goto_prev_tabstop, "Goto next snippet placeholder",
         rotate_selections_first, "Make the first selection your primary one",
         rotate_selections_last, "Make the last selection your primary one",
+        fold, "Close the innermost fold at the cursor",
+        unfold, "Open the innermost fold at the cursor",
+        toggle_fold, "Toggle the innermost fold at the cursor",
+        close_fold, "Close the innermost fold at the cursor",
+        open_fold, "Open the innermost fold at the cursor",
+        unfold_all, "Open all folds",
+        fold_level, "Close folds shallower than count (default 1)",
+        fold_level_1, "Close folds at depth 0",
+        fold_level_2, "Close folds at depth < 2",
+        fold_level_3, "Close folds at depth < 3",
+        fold_level_4, "Close folds at depth < 4",
+        fold_level_5, "Close folds at depth < 5",
+        fold_level_6, "Close folds at depth < 6",
+        fold_level_7, "Close folds at depth < 7",
+        fold_level_8, "Close folds at depth < 8",
+        fold_level_9, "Close folds at depth < 9",
     );
 }
 
@@ -1194,16 +1214,17 @@ fn goto_window_bottom(cx: &mut Context) {
 
 fn move_word_impl<F>(cx: &mut Context, move_fn: F)
 where
-    F: Fn(RopeSlice, Range, usize) -> Range,
+    F: Fn(RopeSlice, &TextAnnotations, Range, usize) -> Range,
 {
     let count = cx.count();
     let (view, doc) = current!(cx.editor);
     let text = doc.text().slice(..);
+    let annotations = view.text_annotations(doc, None);
 
     let selection = doc
         .selection(view.id)
         .clone()
-        .transform(|range| move_fn(text, range, count));
+        .transform(move |range| move_fn(text, &annotations, range, count));
     doc.set_selection(view.id, selection);
 }
 
@@ -1257,12 +1278,13 @@ fn move_next_sub_word_end(cx: &mut Context) {
 
 fn goto_para_impl<F>(cx: &mut Context, move_fn: F)
 where
-    F: Fn(RopeSlice, Range, usize, Movement) -> Range + 'static,
+    F: Fn(RopeSlice, &TextAnnotations, Range, usize, Movement) -> Range + 'static,
 {
     let count = cx.count();
     let motion = move |editor: &mut Editor| {
         let (view, doc) = current!(editor);
         let text = doc.text().slice(..);
+        let annotations = view.text_annotations(doc, None);
         let behavior = if editor.mode == Mode::Select {
             Movement::Extend
         } else {
@@ -1272,7 +1294,9 @@ where
         let selection = doc
             .selection(view.id)
             .clone()
-            .transform(|range| move_fn(text, range, count, behavior));
+            .transform(|range| move_fn(text, &annotations, range, count, behavior));
+
+        drop(annotations);
         doc.set_selection(view.id, selection);
     };
     cx.editor.apply_motion(motion)
@@ -1587,17 +1611,20 @@ fn should_open_url_externally(url: &Url) -> bool {
 
 fn extend_word_impl<F>(cx: &mut Context, extend_fn: F)
 where
-    F: Fn(RopeSlice, Range, usize) -> Range,
+    F: Fn(RopeSlice, &TextAnnotations, Range, usize) -> Range,
 {
     let count = cx.count();
     let (view, doc) = current!(cx.editor);
     let text = doc.text().slice(..);
+    let annotations = view.text_annotations(doc, None);
 
     let selection = doc.selection(view.id).clone().transform(|range| {
-        let word = extend_fn(text, range, count);
+        let word = extend_fn(text, &annotations, range, count);
         let pos = word.cursor(text);
         range.put_cursor(text, pos, true)
     });
+
+    drop(annotations);
     doc.set_selection(view.id, selection);
 }
 
@@ -1716,52 +1743,33 @@ fn find_char(cx: &mut Context, direction: Direction, inclusive: bool, extend: bo
     let count = cx.count();
 
     // need to wait for next key
-    // TODO: should this be done by grapheme rather than char?  For example,
-    // we can't properly handle the line-ending CRLF case here in terms of char.
     cx.on_next_key(move |cx, event| {
         let motion: Motion = if event.code == KeyCode::Enter {
             Box::new(move |editor: &mut Editor| {
                 find_char_line_ending_motion(editor, count, direction, inclusive, extend);
             })
-        } else if let Some(ch) = match event.code {
-            KeyCode::Tab => Some('\t'),
-            KeyCode::Char(ch) => Some(ch),
-            _ => None,
-        } {
+        } else if matches!(event.code, KeyCode::Tab | KeyCode::Char(_)) {
             Box::new(move |editor: &mut Editor| {
-                let (view, doc) = current!(editor);
-                let text = doc.text().slice(..);
+                macro_rules! find_char_impl {
+                    ($matcher:expr) => {{
+                        let search_fn = match direction {
+                            Direction::Forward => find_next_char_impl,
+                            Direction::Backward => find_prev_char_impl,
+                        };
+                        find_char_impl(editor, &search_fn, inclusive, extend, $matcher, count)
+                    }};
+                }
+                match event {
+                    KeyEvent {
+                        code: KeyCode::Tab, ..
+                    } => find_char_impl!('\t'),
 
-                let selection = doc.selection(view.id).clone().transform(|range| {
-                    let cursor_anchor = range.cursor(text);
-                    let cursor_head = next_grapheme_boundary(text, cursor_anchor);
-
-                    // Exclusive search skips the next char after cursor to enable repeated application
-                    let search_start_pos = match (inclusive, direction) {
-                        (true, Direction::Forward) => cursor_head,
-                        (true, Direction::Backward) => cursor_anchor,
-                        (false, Direction::Forward) => cursor_head + 1,
-                        (false, Direction::Backward) => cursor_anchor.saturating_sub(1),
-                    };
-
-                    search::find_nth_char(count, text, ch, search_start_pos, direction)
-                        // Exclusive search should stop on previous character
-                        .map(|pos| match (inclusive, direction) {
-                            (true, Direction::Forward) => pos,
-                            (true, Direction::Backward) => pos,
-                            (false, Direction::Forward) => pos - 1,
-                            (false, Direction::Backward) => pos + 1,
-                        })
-                        .map_or(range, |pos| {
-                            if extend {
-                                range.put_cursor(text, pos, true)
-                            } else {
-                                Range::point(range.cursor(text)).put_cursor(text, pos, true)
-                            }
-                        })
-                });
-
-                doc.set_selection(view.id, selection);
+                    KeyEvent {
+                        code: KeyCode::Char(ch),
+                        ..
+                    } => find_char_impl!(ch),
+                    _ => unreachable!(),
+                }
             })
         } else {
             return;
@@ -1769,6 +1777,88 @@ fn find_char(cx: &mut Context, direction: Direction, inclusive: bool, extend: bo
 
         cx.editor.apply_motion(motion);
     })
+}
+
+#[inline]
+fn find_char_impl<F, M: GraphemeMatcher + Copy>(
+    editor: &mut Editor,
+    search_fn: &F,
+    inclusive: bool,
+    extend: bool,
+    matcher: M,
+    count: usize,
+) where
+    F: Fn(RopeSlice, &TextAnnotations, M, usize, usize, bool) -> Option<usize> + 'static,
+{
+    let (view, doc) = current!(editor);
+    let text = doc.text().slice(..);
+    let annotations = view.text_annotations(doc, None);
+
+    let selection = doc.selection(view.id).clone().transform(|range| {
+        search_fn(
+            text,
+            &annotations,
+            matcher,
+            range.cursor(text),
+            count,
+            inclusive,
+        )
+        .map_or(range, |pos| {
+            if extend {
+                range.put_cursor(text, pos, true)
+            } else {
+                Range::point(range.cursor(text)).put_cursor(text, pos, true)
+            }
+        })
+    });
+    drop(annotations);
+    doc.set_selection(view.id, selection);
+}
+
+fn find_next_char_impl(
+    text: RopeSlice,
+    annotations: &TextAnnotations,
+    matcher: impl GraphemeMatcher,
+    pos: usize,
+    n: usize,
+    inclusive: bool,
+) -> Option<usize> {
+    if inclusive {
+        search::find_folded_nth_next(text, &annotations.folds, matcher, pos, n)
+    } else {
+        let n = match text
+            .folded_graphemes_at(&annotations.folds, text.char_to_byte(pos))
+            .nth(1)
+        {
+            Some(g) if matcher.grapheme_match(g) => n + 1,
+            _ => n,
+        };
+        search::find_folded_nth_next(text, &annotations.folds, matcher, pos, n)
+            .map(|idx| prev_folded_grapheme_boundary(text, &annotations.folds, idx))
+    }
+}
+
+fn find_prev_char_impl(
+    text: RopeSlice,
+    annotations: &TextAnnotations,
+    matcher: impl GraphemeMatcher,
+    pos: usize,
+    n: usize,
+    inclusive: bool,
+) -> Option<usize> {
+    if inclusive {
+        search::find_folded_nth_prev(text, &annotations.folds, matcher, pos, n)
+    } else {
+        let n = match text
+            .folded_graphemes_at(&annotations.folds, text.char_to_byte(pos))
+            .prev()
+        {
+            Some(g) if matcher.grapheme_match(g) => n + 1,
+            _ => n,
+        };
+        search::find_folded_nth_prev(text, &annotations.folds, matcher, pos, n)
+            .map(|idx| next_folded_grapheme_boundary(text, &annotations.folds, idx))
+    }
 }
 
 fn find_till_char(cx: &mut Context) {
@@ -2813,6 +2903,7 @@ fn extend_line_above(cx: &mut Context) {
 fn extend_line_impl(cx: &mut Context, extend: Extend) {
     let count = cx.count();
     let (view, doc) = current!(cx.editor);
+    let annotations = view.fold_annotations(doc);
 
     let text = doc.text();
     let selection = doc.selection(view.id).clone().transform(|range| {
@@ -2827,18 +2918,48 @@ fn extend_line_impl(cx: &mut Context, extend: Extend) {
         // extend to previous/next line if current line is selected
         let (anchor, head) = if range.from() == start && range.to() == end {
             match extend {
-                Extend::Above => (end, text.line_to_char(start_line.saturating_sub(count))),
+                Extend::Above => (
+                    end,
+                    text.line_to_char(text.slice(..).nth_prev_folded_line(
+                        &annotations,
+                        start_line,
+                        count,
+                    )),
+                ),
                 Extend::Below => (
                     start,
-                    text.line_to_char((end_line + count + 1).min(text.len_lines())),
+                    text.line_to_char({
+                        let mut idx =
+                            text.slice(..)
+                                .nth_next_folded_line(&annotations, end_line, count);
+                        if idx < text.len_lines() {
+                            idx += 1;
+                        }
+                        idx
+                    }),
                 ),
             }
         } else {
             match extend {
-                Extend::Above => (end, text.line_to_char(start_line.saturating_sub(count - 1))),
+                Extend::Above => (
+                    end,
+                    text.line_to_char(text.slice(..).nth_prev_folded_line(
+                        &annotations,
+                        start_line,
+                        count - 1,
+                    )),
+                ),
                 Extend::Below => (
                     start,
-                    text.line_to_char((end_line + count).min(text.len_lines())),
+                    text.line_to_char({
+                        let mut idx =
+                            text.slice(..)
+                                .nth_next_folded_line(&annotations, end_line, count - 1);
+                        if idx < text.len_lines() {
+                            idx += 1;
+                        }
+                        idx
+                    }),
                 ),
             }
         };
@@ -3813,7 +3934,7 @@ async fn make_format_callback(
     Ok(call)
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Open {
     Below,
     Above,
@@ -3854,6 +3975,7 @@ fn open(cx: &mut Context, open: Open, comment_continuation: CommentContinuation)
     let config = cx.editor.config();
     let (view, doc) = current!(cx.editor);
     let loader = cx.editor.syn_loader.load();
+    let mut annotations = view.text_annotations(doc, None);
 
     let text = doc.text().slice(..);
     let contents = doc.text();
@@ -3863,6 +3985,33 @@ fn open(cx: &mut Context, open: Open, comment_continuation: CommentContinuation)
     let mut ranges = SmallVec::with_capacity(selection.len());
 
     let mut transaction = Transaction::change_by_selection(contents, selection, |range| {
+        // if open is Below and next line is folded,
+        // move the range to the next visible line, and open Above
+        let (range, open) = (open == Open::Below)
+            .then(|| {
+                let next_line_is_folded = {
+                    let next_line = text.char_to_line(prev_grapheme_boundary(text, range.to())) + 1;
+                    annotations
+                        .folds
+                        .superest_fold_containing(next_line, |fold| fold.start.line..=fold.end.line)
+                        .is_some()
+                };
+
+                next_line_is_folded.then(|| {
+                    move_vertically(
+                        text,
+                        *range,
+                        Direction::Forward,
+                        1,
+                        Movement::Move,
+                        &TextFormat::default(),
+                        &mut annotations,
+                    )
+                })
+            })
+            .flatten()
+            .map_or((*range, open), |range| (range, Open::Above));
+
         // the line number, where the cursor is currently
         let curr_line_num = text.char_to_line(match open {
             Open::Below => graphemes::prev_grapheme_boundary(text, range.to()),
@@ -3964,6 +4113,7 @@ fn open(cx: &mut Context, open: Open, comment_continuation: CommentContinuation)
             Some(text.into()),
         )
     });
+    drop(annotations);
 
     transaction = transaction.with_selection(Selection::new(ranges, selection.primary_index()));
 
@@ -4040,12 +4190,22 @@ fn extend_to_last_line(cx: &mut Context) {
 fn goto_last_line_impl(cx: &mut Context, movement: Movement) {
     let (view, doc) = current!(cx.editor);
     let text = doc.text().slice(..);
-    let line_idx = if text.line(text.len_lines() - 1).len_chars() == 0 {
-        // If the last line is blank, don't jump to it.
-        text.len_lines().saturating_sub(2)
+    let annotations = &view.fold_annotations(doc);
+
+    let last_visible_line = if let Some(fold) = annotations
+        .superest_fold_containing(text.len_lines(), |fold| fold.start.line..=fold.end.line)
+    {
+        fold.start.line - 1
     } else {
-        text.len_lines() - 1
+        text.len_lines().saturating_sub(1)
     };
+
+    let line_idx = if text.line(last_visible_line).len_chars() == 0 {
+        text.prev_folded_line(annotations, last_visible_line)
+    } else {
+        last_visible_line
+    };
+
     let pos = text.line_to_char(line_idx);
     let selection = doc
         .selection(view.id)
@@ -4743,7 +4903,13 @@ pub mod insert {
         delete_by_selection_insert_mode(
             cx,
             |text, range| {
-                let anchor = movement::move_prev_word_start(text, *range, count).from();
+                let anchor = movement::move_prev_word_start(
+                    text,
+                    &TextAnnotations::default(),
+                    *range,
+                    count,
+                )
+                .from();
                 let next = Range::new(anchor, range.cursor(text));
                 let range = exclude_cursor(text, next, *range);
                 (range.from(), range.to())
@@ -4757,7 +4923,9 @@ pub mod insert {
         delete_by_selection_insert_mode(
             cx,
             |text, range| {
-                let head = movement::move_next_word_end(text, *range, count).to();
+                let head =
+                    movement::move_next_word_end(text, &TextAnnotations::default(), *range, count)
+                        .to();
                 (range.cursor(text), head)
             },
             Direction::Forward,
@@ -4977,6 +5145,7 @@ fn paste_impl(
 
     let text = doc.text();
     let selection = doc.selection(view.id);
+    let annotations = view.fold_annotations(doc);
 
     let mut offset = 0;
     let mut ranges = SmallVec::with_capacity(selection.len());
@@ -4988,12 +5157,15 @@ fn paste_impl(
             // paste linewise after
             (Paste::After, true) => {
                 let line = range.line_range(text.slice(..)).1;
-                text.line_to_char((line + 1).min(text.len_lines()))
+                text.line_to_char(text.slice(..).next_folded_line(&annotations, line))
             }
             // paste insert
             (Paste::Before, false) => range.from(),
             // paste append
-            (Paste::After, false) => range.to(),
+            (Paste::After, false) => text.slice(..).next_folded_char(
+                &annotations,
+                prev_grapheme_boundary(text.slice(..), range.to()),
+            ),
             // paste at cursor
             (Paste::Cursor, _) => range.cursor(text.slice(..)),
         };
@@ -5547,8 +5719,21 @@ fn toggle_comments_impl(cx: &mut Context, comment_transaction: CommentTransactio
         .and_then(|lc| lc.block_comment_tokens.as_ref())
         .map(|tc| &tc[..]);
 
+    // Zed-like commenting of folded content: when the selection covers the
+    // visible header line of a CLOSED fold, hidden body lines are collapsed
+    // onto the header and would otherwise be missed. Expand across closed
+    // folds (including nested folds via the outer body and bridge-adjacent
+    // closed-fold chains) so hidden lines are commented too. Open folds and
+    // the no-fold case return the selection unchanged.
+    let expanded_selection = match doc.fold_container(view.id) {
+        Some(container) => {
+            container.expand_selection_for_comments(doc.text().slice(..), doc.selection(view.id))
+        }
+        None => doc.selection(view.id).clone(),
+    };
+
     let transaction =
-        comment_transaction(line_token, block_tokens, doc.text(), doc.selection(view.id));
+        comment_transaction(line_token, block_tokens, doc.text(), &expanded_selection);
 
     doc.apply(&transaction, view.id);
     exit_select_mode(cx);
@@ -5981,11 +6166,15 @@ fn split(editor: &mut Editor, action: Action) {
     let id = doc.id();
     let selection = doc.selection(view.id).clone();
     let offset = doc.view_offset(view.id);
+    let container = doc.fold_container(view.id).cloned();
 
     editor.switch(id, action);
 
     // match the selection in the previous view
     let (view, doc) = current!(editor);
+    if let Some(container) = container {
+        doc.insert_fold_container(view.id, container);
+    }
     doc.set_selection(view.id, selection);
     // match the view scroll offset (switch doesn't handle this fully
     // since the selection is only matched after the split)
@@ -7102,31 +7291,28 @@ fn jump_to_word(cx: &mut Context, behaviour: Movement) {
     // Calculate the jump candidates: ranges for any visible words with two or
     // more characters.
     let alphabet = &cx.editor.config().jump_label_alphabet;
-    if alphabet.is_empty() {
-        return;
-    }
-
     let jump_label_limit = alphabet.len() * alphabet.len();
     let mut words = Vec::with_capacity(jump_label_limit);
     let (view, doc) = current_ref!(cx.editor);
     let text = doc.text().slice(..);
+    let annotations = view.text_annotations(doc, None);
 
     // This is not necessarily exact if there is virtual text like soft wrap.
     // It's ok though because the extra jump labels will not be rendered.
     let start = text.line_to_char(text.char_to_line(doc.view_offset(view.id).anchor));
-    let end = text.line_to_char(view.estimate_last_doc_line(doc) + 1);
+    let end = text.line_to_char(view.estimate_last_doc_line(&annotations, doc) + 1);
 
     let primary_selection = doc.selection(view.id).primary();
     let cursor = primary_selection.cursor(text);
     let mut cursor_fwd = Range::point(cursor);
     let mut cursor_rev = Range::point(cursor);
     if text.get_char(cursor).is_some_and(|c| !c.is_whitespace()) {
-        let cursor_word_end = movement::move_next_word_end(text, cursor_fwd, 1);
+        let cursor_word_end = movement::move_next_word_end(text, &annotations, cursor_fwd, 1);
         //  single grapheme words need a special case
         if cursor_word_end.anchor == cursor {
             cursor_fwd = cursor_word_end;
         }
-        let cursor_word_start = movement::move_prev_word_start(text, cursor_rev, 1);
+        let cursor_word_start = movement::move_prev_word_start(text, &annotations, cursor_rev, 1);
         if cursor_word_start.anchor == next_grapheme_boundary(text, cursor) {
             cursor_rev = cursor_word_start;
         }
@@ -7134,7 +7320,7 @@ fn jump_to_word(cx: &mut Context, behaviour: Movement) {
     'outer: loop {
         let mut changed = false;
         while cursor_fwd.head < end {
-            cursor_fwd = movement::move_next_word_end(text, cursor_fwd, 1);
+            cursor_fwd = movement::move_next_word_end(text, &annotations, cursor_fwd, 1);
             // The cursor is on a word that is atleast two graphemes long and
             // madeup of word characters. The latter condition is needed because
             // move_next_word_end simply treats a sequence of characters from
@@ -7162,7 +7348,7 @@ fn jump_to_word(cx: &mut Context, behaviour: Movement) {
             break;
         }
         while cursor_rev.head > start {
-            cursor_rev = movement::move_prev_word_start(text, cursor_rev, 1);
+            cursor_rev = movement::move_prev_word_start(text, &annotations, cursor_rev, 1);
             // The cursor is on a word that is atleast two graphemes long and
             // madeup of word characters. The latter condition is needed because
             // move_prev_word_start simply treats a sequence of characters from
@@ -7193,6 +7379,7 @@ fn jump_to_word(cx: &mut Context, behaviour: Movement) {
             break;
         }
     }
+    drop(annotations);
     jump_to_label(cx, words, behaviour)
 }
 
@@ -7225,4 +7412,113 @@ fn lsp_or_syntax_workspace_symbol_picker(cx: &mut Context) {
     } else {
         syntax_workspace_symbol_picker(cx);
     }
+}
+
+fn innermost_fold_start_at_cursor(cx: &mut Context) -> Option<usize> {
+    let (view, doc) = current_ref!(cx.editor);
+    let text = doc.text().slice(..);
+    let cursor = doc.selection(view.id).primary().cursor(text);
+    doc.fold_container(view.id)?.innermost_containing(cursor)
+}
+
+fn set_innermost_fold_closed(cx: &mut Context, closed: bool) {
+    let Some(start_idx) = innermost_fold_start_at_cursor(cx) else {
+        cx.editor.set_status("no fold at cursor");
+        return;
+    };
+
+    let (view, doc) = current!(cx.editor);
+    let view_id = view.id;
+    doc.with_fold_container_mut(view_id, |container| {
+        container.set_closed(start_idx, closed);
+    });
+    doc.sync_cursor_after_fold_change(view);
+}
+
+/// Close the innermost fold containing the cursor (`zC` / `zf`).
+fn fold(cx: &mut Context) {
+    close_fold(cx);
+}
+
+/// Open the innermost fold containing the cursor (`zo` / `zF`).
+fn unfold(cx: &mut Context) {
+    open_fold(cx);
+}
+
+/// Toggle the closed state of the innermost fold at the cursor (`za`).
+fn toggle_fold(cx: &mut Context) {
+    let Some(start_idx) = innermost_fold_start_at_cursor(cx) else {
+        cx.editor.set_status("no fold at cursor");
+        return;
+    };
+
+    let (view, doc) = current!(cx.editor);
+    let view_id = view.id;
+    let toggled =
+        doc.with_fold_container_mut(view_id, |container| container.toggle_closed(start_idx));
+    if !toggled {
+        cx.editor.set_status("no fold at cursor");
+        return;
+    }
+    doc.sync_cursor_after_fold_change(view);
+}
+
+fn close_fold(cx: &mut Context) {
+    set_innermost_fold_closed(cx, true);
+}
+
+fn open_fold(cx: &mut Context) {
+    set_innermost_fold_closed(cx, false);
+}
+
+fn unfold_all(cx: &mut Context) {
+    let (view, doc) = current!(cx.editor);
+    let view_id = view.id;
+    doc.with_fold_container_mut(view_id, |container| {
+        container.unfold_all();
+    });
+    doc.sync_cursor_after_fold_change(view);
+}
+
+fn fold_to_level_impl(cx: &mut Context, level: usize) {
+    let (view, doc) = current!(cx.editor);
+    let view_id = view.id;
+    doc.with_fold_container_mut(view_id, |container| {
+        container.fold_to_level(level);
+    });
+    doc.sync_cursor_after_fold_change(view);
+}
+
+/// Close folds at exact nesting level `cx.count` (default 1). Useful as `:fold-level`.
+fn fold_level(cx: &mut Context) {
+    let level = cx.count.map(|c| c.get()).unwrap_or(1);
+    fold_to_level_impl(cx, level);
+}
+
+fn fold_level_1(cx: &mut Context) {
+    fold_to_level_impl(cx, 1);
+}
+fn fold_level_2(cx: &mut Context) {
+    fold_to_level_impl(cx, 2);
+}
+fn fold_level_3(cx: &mut Context) {
+    fold_to_level_impl(cx, 3);
+}
+fn fold_level_4(cx: &mut Context) {
+    fold_to_level_impl(cx, 4);
+}
+fn fold_level_5(cx: &mut Context) {
+    fold_to_level_impl(cx, 5);
+}
+fn fold_level_6(cx: &mut Context) {
+    fold_to_level_impl(cx, 6);
+}
+fn fold_level_7(cx: &mut Context) {
+    fold_to_level_impl(cx, 7);
+}
+fn fold_level_8(cx: &mut Context) {
+    fold_to_level_impl(cx, 8);
+}
+fn fold_level_9(cx: &mut Context) {
+    fold_to_level_impl(cx, 9);
 }

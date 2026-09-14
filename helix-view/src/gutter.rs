@@ -1,6 +1,7 @@
 use std::fmt::Write;
 
 use helix_core::syntax::config::LanguageServerFeature;
+use helix_core::text_folding::Fold;
 
 use crate::{
     editor::GutterType,
@@ -29,6 +30,7 @@ impl GutterType {
             GutterType::Diagnostics => {
                 diagnostics_or_breakpoints(editor, doc, view, theme, is_focused)
             }
+            GutterType::Folds => folds(editor, doc, view, theme, is_focused),
             GutterType::LineNumbers => line_numbers(editor, doc, view, theme, is_focused),
             GutterType::Spacer => padding(editor, doc, view, theme, is_focused),
             GutterType::Diff => diff(editor, doc, view, theme, is_focused),
@@ -39,6 +41,7 @@ impl GutterType {
     pub fn width(self, view: &View, doc: &Document) -> usize {
         match self {
             GutterType::Diagnostics => 1,
+            GutterType::Folds => 1,
             GutterType::LineNumbers => line_numbers_width(view, doc),
             GutterType::Spacer => 1,
             GutterType::Diff => 1,
@@ -150,8 +153,9 @@ pub fn line_numbers<'doc>(
 ) -> GutterFn<'doc> {
     let text = doc.text().slice(..);
     let width = line_numbers_width(view, doc);
+    let annotations = view.text_annotations(doc, None);
 
-    let last_line_in_view = view.estimate_last_doc_line(doc);
+    let last_line_in_view = view.estimate_last_doc_line(&annotations, doc);
 
     // Whether to draw the line number for the last line of the
     // document or not.  We only draw it if it's not an empty line.
@@ -167,13 +171,54 @@ pub fn line_numbers<'doc>(
     let line_number = editor.config().line_number;
     let mode = editor.mode;
 
+    // folded lines between `line` and `current_line`
+    let mut folded_lines = None;
+    let folded_lines_of = |fold: Fold| fold.end.line - fold.start.line + 1;
+
     Box::new(
         move |line: usize, selected: bool, first_visual_line: bool, out: &mut String| {
+            let fold_annotations = &annotations.folds;
+
             if line == last_line_in_view && !draw_last {
                 write!(out, "{:>1$}", '~', width).unwrap();
                 Some(linenr)
             } else {
                 use crate::{document::Mode, editor::LineNumber};
+                use std::cmp::Ordering::*;
+                use std::cmp::{max, min};
+
+                // calculate folded lines
+                match current_line.cmp(&line) {
+                    Greater if folded_lines.is_none() => {
+                        fold_annotations.reset_pos(line, |fold| fold.start.line);
+                        let line_range = min(current_line, line)..=max(current_line, line);
+                        folded_lines = Some(fold_annotations.folded_lines_between(&line_range));
+                    }
+                    Greater => match folded_lines {
+                        Some(n) if n > 0 => {
+                            if let Some(fold) =
+                                fold_annotations.consume_next(line, |fold| fold.end.line + 1)
+                            {
+                                folded_lines = Some(n - folded_lines_of(fold))
+                            }
+                        }
+                        _ => (),
+                    },
+                    Equal => {
+                        if folded_lines.is_none() {
+                            fold_annotations.reset_pos(line, |fold| fold.start.line);
+                        }
+                        fold_annotations.consume_next(line, |fold| fold.end.line + 1);
+                        folded_lines = Some(0);
+                    }
+                    Less => {
+                        if let Some(fold) =
+                            fold_annotations.consume_next(line, |fold| fold.end.line + 1)
+                        {
+                            folded_lines = Some(folded_lines.unwrap() + folded_lines_of(fold));
+                        }
+                    }
+                }
 
                 let relative = line_number == LineNumber::Relative
                     && mode != Mode::Insert
@@ -181,7 +226,26 @@ pub fn line_numbers<'doc>(
                     && current_line != line;
 
                 let display_num = if relative {
-                    current_line.abs_diff(line)
+                    match current_line
+                        .abs_diff(line)
+                        .checked_sub(folded_lines.unwrap_or(0))
+                    {
+                        Some(r) => r,
+                        None => {
+                            let msg = format!(
+                                "`folded_lines` can not exceed the abs between `current_line` and `line`\n\
+                                \tcurrent_line = {current_line}; \
+                                \tline = {line}; \
+                                \tfolded_lines = {folded_lines:?}"
+                            );
+                            if cfg!(debug_assertions) {
+                                panic!("{msg}");
+                            } else {
+                                log::error!("{msg}");
+                                current_line.abs_diff(line)
+                            }
+                        }
+                    }
                 } else {
                     line + 1
                 };
@@ -227,6 +291,56 @@ pub fn padding<'doc>(
     _is_focused: bool,
 ) -> GutterFn<'doc> {
     Box::new(|_line: usize, _selected: bool, _first_visual_line: bool, _out: &mut String| None)
+}
+
+pub fn folds<'doc>(
+    _editor: &'doc Editor,
+    doc: &'doc Document,
+    view: &View,
+    theme: &Theme,
+    _is_focused: bool,
+) -> GutterFn<'doc> {
+    let style = theme
+        .try_get("ui.gutter.fold")
+        .unwrap_or_else(|| theme.get("ui.linenr"));
+    let fold_container = doc.fold_container(view.id);
+    let text = doc.text().slice(..);
+
+    Box::new(move |line: usize, _selected: bool, first_visual_line: bool, out: &mut String| {
+        if !first_visual_line {
+            return None;
+        }
+
+        let Some(fold_container) = fold_container else {
+            write!(out, " ").unwrap();
+            return Some(style);
+        };
+
+        // `StartFoldPoint::header` is a char index; map to the visible header line.
+        let start_idxs: Vec<_> = fold_container
+            .start_points()
+            .iter()
+            .enumerate()
+            .filter(|(_, sfp)| text.char_to_line(sfp.header) == line)
+            .map(|(idx, _)| idx)
+            .collect();
+        let Some(start_idx) = start_idxs
+            .into_iter()
+            .max_by_key(|&idx| fold_container.depth(idx))
+        else {
+            write!(out, " ").unwrap();
+            return Some(style);
+        };
+
+        let closed = fold_container.start_points()[start_idx].closed;
+        let glyph = if closed {
+            '▸' // U+25B8 BLACK RIGHT-POINTING SMALL TRIANGLE
+        } else {
+            '▾' // U+25BE BLACK DOWN-POINTING SMALL TRIANGLE
+        };
+        write!(out, "{glyph}").unwrap();
+        Some(style)
+    })
 }
 
 pub fn breakpoints<'doc>(

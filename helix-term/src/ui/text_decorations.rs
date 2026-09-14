@@ -1,8 +1,11 @@
 use std::cmp::Ordering;
 
 use helix_core::doc_formatter::FormattedGrapheme;
+use helix_core::text_annotations::TextAnnotations;
+use helix_core::text_folding::FoldAnnotations;
 use helix_core::Position;
 use helix_view::editor::CursorCache;
+use helix_view::theme::{Style, Theme};
 
 use crate::ui::document::{LinePos, TextRenderer};
 
@@ -169,6 +172,39 @@ impl Decoration for Cursor<'_> {
             let position = grapheme.visual_pos - renderer.offset;
             self.cache.set(Some(position));
         }
+        usize::MAX
+    }
+}
+
+pub(crate) struct FoldDecoration<'a> {
+    annotations: FoldAnnotations<'a>,
+    style: Style,
+}
+
+impl<'a> FoldDecoration<'a> {
+    pub(crate) fn new(annotations: &'a TextAnnotations<'a>, theme: &Theme) -> Self {
+        Self {
+            annotations: annotations.folds.clone(),
+            style: theme.get("ui.virtual.fold-decoration"),
+        }
+    }
+}
+
+impl<'a> Decoration for FoldDecoration<'a> {
+    fn render_virt_lines(
+        &mut self,
+        _renderer: &mut TextRenderer,
+        _pos: LinePos,
+        _virt_off: Position,
+    ) -> Position {
+        // Closed-fold placeholders are shown inline via `Document::fold_placeholders`
+        // (`{...}` / `[...]` / …). Keep the decoration registered for API compatibility.
+        let _ = (&self.annotations, self.style);
+        Position::new(0, 0)
+    }
+
+    fn reset_pos(&mut self, pos: usize) -> usize {
+        self.annotations.reset_pos(pos, |fold| fold.start.char - 1);
         usize::MAX
     }
 }

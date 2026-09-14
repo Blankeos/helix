@@ -23,7 +23,8 @@ use tree_house::{
     query_iter::QueryIter,
     tree_sitter::{
         query::{InvalidPredicateError, UserPredicate},
-        Capture, Grammar, InactiveQueryCursor, InputEdit, Node, Pattern, Query, RopeInput, Tree,
+        Capture, Grammar, InactiveQueryCursor, InputEdit, Node, Pattern, Query, QueryCursor,
+        RopeInput, Tree,
     },
     Error, InjectionLanguageMarker, LanguageConfig as SyntaxConfig, Layer,
 };
@@ -43,6 +44,7 @@ pub struct LanguageData {
     indent_query: OnceCell<Option<IndentQuery>>,
     textobject_query: OnceCell<Option<TextObjectQuery>>,
     tag_query: OnceCell<Option<TagQuery>>,
+    fold_query: OnceCell<Option<FoldQuery>>,
     rainbow_query: OnceCell<Option<RainbowQuery>>,
 }
 
@@ -54,6 +56,7 @@ impl LanguageData {
             indent_query: OnceCell::new(),
             textobject_query: OnceCell::new(),
             tag_query: OnceCell::new(),
+            fold_query: OnceCell::new(),
             rainbow_query: OnceCell::new(),
         }
     }
@@ -192,6 +195,36 @@ impl LanguageData {
             .get_or_init(|| {
                 let grammar = self.syntax_config(loader)?.grammar;
                 Self::compile_tag_query(grammar, &self.config)
+                    .map_err(|err| {
+                        log::error!("{err}");
+                    })
+                    .ok()
+                    .flatten()
+            })
+            .as_ref()
+    }
+
+    /// Compiles the folds.scm query for a language.
+    /// This function should only be used by this module or the xtask crate.
+    pub fn compile_fold_query(
+        grammar: Grammar,
+        config: &LanguageConfiguration,
+    ) -> Result<Option<FoldQuery>> {
+        let name = &config.language_id;
+        let text = read_query(name, "folds.scm");
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let query = Query::new(grammar, &text, |_, _| Ok(()))
+            .with_context(|| format!("Failed to compile folds.scm query for '{name}'"))?;
+        Ok(Some(FoldQuery { query }))
+    }
+
+    fn fold_query(&self, loader: &Loader) -> Option<&FoldQuery> {
+        self.fold_query
+            .get_or_init(|| {
+                let grammar = self.syntax_config(loader)?.grammar;
+                Self::compile_fold_query(grammar, &self.config)
                     .map_err(|err| {
                         log::error!("{err}");
                     })
@@ -418,6 +451,10 @@ impl Loader {
 
     pub fn tag_query(&self, lang: Language) -> Option<&TagQuery> {
         self.language(lang).tag_query(self)
+    }
+
+    pub fn fold_query(&self, lang: Language) -> Option<&FoldQuery> {
+        self.language(lang).fold_query(self)
     }
 
     fn rainbow_query(&self, lang: Language) -> Option<&RainbowQuery> {
@@ -1048,24 +1085,113 @@ impl TextObjectQuery {
         node: &Node<'a>,
         slice: RopeSlice<'a>,
     ) -> Option<impl Iterator<Item = CapturedNode<'a>>> {
-        let capture = capture_names
+        capture_names
             .iter()
-            .find_map(|cap| self.query.get_capture(cap))?;
+            .find_map(|cap| self.query.get_capture(cap))
+            .map(|capture| {
+                let mut cursor = self.cursor(node, slice);
+                iter::from_fn(move || {
+                    cursor
+                        .next_match()
+                        .map(|mat| mat.nodes_for_capture(capture).cloned().collect::<Vec<_>>())
+                })
+                .filter_map(|nodes| match nodes.len() {
+                    0 => None,
+                    1 => nodes.into_iter().map(CapturedNode::Single).next(),
+                    2.. => Some(CapturedNode::Grouped(nodes)),
+                })
+            })
+    }
+
+    pub fn capture_nodes_all<'a>(
+        &'a self,
+        capture_names: &'a [&str],
+        node: &Node<'a>,
+        slice: RopeSlice<'a>,
+    ) -> impl Iterator<Item = (Capture, CapturedNode)> + use<'a> {
+        let mut cursor = self.cursor(node, slice);
+        let captures: Vec<_> = capture_names
+            .iter()
+            .filter_map(|name| self.query.get_capture(name))
+            .collect();
+
+        iter::from_fn(move || {
+            cursor.next_match().map(|query_match| {
+                captures
+                    .iter()
+                    .filter_map(|&cap| {
+                        let nodes: Vec<_> = query_match.nodes_for_capture(cap).cloned().collect();
+                        match nodes.len() {
+                            0 => None,
+                            1 => nodes
+                                .into_iter()
+                                .map(|n| (cap, CapturedNode::Single(n)))
+                                .next(),
+                            2.. => Some((cap, CapturedNode::Grouped(nodes))),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .flatten()
+    }
+
+    pub fn cursor<'a>(
+        &'a self,
+        node: &Node<'a>,
+        slice: RopeSlice<'a>,
+    ) -> QueryCursor<'_, '_, RopeInput> {
+        InactiveQueryCursor::new(0..u32::MAX, TREE_SITTER_MATCH_LIMIT).execute_query(
+            &self.query,
+            node,
+            RopeInput::new(slice),
+        )
+    }
+
+    pub fn query(&self) -> &Query {
+        &self.query
+    }
+}
+
+#[derive(Debug)]
+pub struct FoldQuery {
+    query: Query,
+}
+
+impl FoldQuery {
+    pub fn new(query: Query) -> Self {
+        Self { query }
+    }
+
+    /// Returns list of `(byte_start, byte_end)` for `@fold` captures spanning
+    /// at least two lines.
+    pub fn fold_ranges(&self, root: &Node, source: RopeSlice) -> Vec<(usize, usize)> {
+        let Some(capture) = self.query.get_capture("fold") else {
+            return Vec::new();
+        };
 
         let mut cursor = InactiveQueryCursor::new(0..u32::MAX, TREE_SITTER_MATCH_LIMIT)
-            .execute_query(&self.query, node, RopeInput::new(slice));
-        let capture_node = iter::from_fn(move || {
-            let mat = cursor.next_match()?;
-            Some(mat.nodes_for_capture(capture).cloned().collect())
-        })
-        .filter_map(move |nodes: Vec<_>| {
-            if nodes.len() > 1 {
-                Some(CapturedNode::Grouped(nodes))
-            } else {
-                nodes.into_iter().map(CapturedNode::Single).next()
+            .execute_query(&self.query, root, RopeInput::new(source));
+
+        let mut ranges = Vec::new();
+        while let Some(query_match) = cursor.next_match() {
+            for node in query_match.nodes_for_capture(capture) {
+                let start = node.start_byte() as usize;
+                let end = node.end_byte() as usize;
+                if start >= end {
+                    continue;
+                }
+                // Only keep folds that span at least two lines.
+                if source.byte_to_line(start) < source.byte_to_line(end.saturating_sub(1)) {
+                    ranges.push((start, end));
+                }
             }
-        });
-        Some(capture_node)
+        }
+        ranges
+    }
+
+    pub fn query(&self) -> &Query {
+        &self.query
     }
 }
 
@@ -1388,6 +1514,100 @@ mod test {
             ),
             0,
             source.len(),
+        );
+    }
+
+    #[test]
+    fn test_match_around_comment() {
+        let text = RopeSlice::from(
+            "fn f() {}\n\
+            // abc\n\
+            // def\n\
+            // ghi\n\
+            fn g() {}",
+        );
+
+        let lang = LOADER.language_for_name("rust").unwrap();
+        let syntax = Syntax::new(text, lang, &LOADER).unwrap();
+        let root_node = &syntax.tree().root_node();
+        let textobject_query = LOADER.textobject_query(lang).unwrap();
+
+        let result = textobject_query
+            .capture_nodes("comment.around", root_node, text)
+            .unwrap()
+            .next()
+            .map(|node| node.byte_range())
+            .unwrap();
+        let expected = 10..30;
+
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_tsx_jsx_tag_fold_ranges() {
+        // Nested title={…}/message={…} inside a multi-line opening tag must not
+        // prevent a jsx_opening_element fold that runs through `>`.
+        let source = Rope::from_str(
+            r#"export function Page() {
+  return (
+    <Show
+      when={is404}
+      fallback={
+        <ErrorDisplay
+          code={abortStatusCode?.toString() ?? "500"}
+          title={
+            ERROR_MAP[abortStatusCode as unknown as keyof typeof ERROR_MAP] ?? "Server Error"
+          }
+          message={
+            (abortReason as string) ?? "Something went wrong on our end. Please try again later."
+          }
+        >
+          <HomeButton />
+        </ErrorDisplay>
+      }
+    >
+      <ErrorDisplay
+        code="404"
+        title="Page Not Found"
+        message="Sorry, this page could not be found."
+      >
+        <HomeButton />
+      </ErrorDisplay>
+    </Show>
+  );
+}
+"#,
+        );
+        let lang = LOADER.language_for_name("tsx").unwrap();
+        let syntax = Syntax::new(source.slice(..), lang, &LOADER).unwrap();
+        let fold_query = LOADER.fold_query(lang).expect("tsx folds query");
+        let ranges = fold_query.fold_ranges(&syntax.tree().root_node(), source.slice(..));
+
+        let line_of = |byte: usize| source.byte_to_line(byte);
+        let labeled: Vec<(usize, usize)> = ranges
+            .iter()
+            .map(|&(s, e)| (line_of(s), line_of(e.saturating_sub(1).max(s))))
+            .collect();
+
+        // Fallback ErrorDisplay attrs through `>` (L6-L14)
+        assert!(
+            labeled.iter().any(|&(s, e)| s == 5 && e == 13),
+            "expected fallback ErrorDisplay attrs L6-L14, got {labeled:?}"
+        );
+        // Fallback ErrorDisplay element through closer (L6-L16)
+        assert!(
+            labeled.iter().any(|&(s, e)| s == 5 && e == 15),
+            "expected fallback ErrorDisplay element L6-L16, got {labeled:?}"
+        );
+        // Nested title={…}
+        assert!(
+            labeled.iter().any(|&(s, e)| s == 7 && e == 9),
+            "expected title jsx_expression L8-L10, got {labeled:?}"
+        );
+        // 404 ErrorDisplay attrs L19-L23
+        assert!(
+            labeled.iter().any(|&(s, e)| s == 18 && e == 22),
+            "expected 404 ErrorDisplay attrs L19-L23, got {labeled:?}"
         );
     }
 }
