@@ -7418,8 +7418,7 @@ fn innermost_fold_start_at_cursor(cx: &mut Context) -> Option<usize> {
     let (view, doc) = current_ref!(cx.editor);
     let text = doc.text().slice(..);
     let cursor = doc.selection(view.id).primary().cursor(text);
-    doc.fold_container(view.id)?
-        .innermost_containing(cursor)
+    doc.fold_container(view.id)?.innermost_containing(cursor)
 }
 
 fn set_innermost_fold_closed(cx: &mut Context, closed: bool) {
@@ -7455,9 +7454,8 @@ fn toggle_fold(cx: &mut Context) {
 
     let (view, doc) = current!(cx.editor);
     let view_id = view.id;
-    let toggled = doc.with_fold_container_mut(view_id, |container| {
-        container.toggle_closed(start_idx)
-    });
+    let toggled =
+        doc.with_fold_container_mut(view_id, |container| container.toggle_closed(start_idx));
     if !toggled {
         cx.editor.set_status("no fold at cursor");
         return;

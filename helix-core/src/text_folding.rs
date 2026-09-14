@@ -825,11 +825,7 @@ impl FoldContainer {
 
     /// Closed fold that immediately precedes `fold` across a syntactic bridge,
     /// if any (ExactPage: props object before the paren/JSX chain).
-    pub fn adjacent_predecessor<'a>(
-        &'a self,
-        text: RopeSlice,
-        fold: Fold<'a>,
-    ) -> Option<Fold<'a>> {
+    pub fn adjacent_predecessor<'a>(&'a self, text: RopeSlice, fold: Fold<'a>) -> Option<Fold<'a>> {
         if !fold.is_closed() || fold.start.header == 0 || fold.start.header >= text.len_chars() {
             return None;
         }
@@ -1163,7 +1159,9 @@ impl FoldContainer {
         let indent_of = |line: usize| -> Option<usize> {
             let slice = text.line(line);
             if slice.len_chars() == 0
-                || slice.chars().all(|c| c.is_whitespace() || char_is_line_ending(c))
+                || slice
+                    .chars()
+                    .all(|c| c.is_whitespace() || char_is_line_ending(c))
             {
                 return None; // blank — ignore for indent comparison
             }
@@ -1217,24 +1215,14 @@ impl FoldContainer {
                             any = true;
                             let allowed = matches!(
                                 ch,
-                                ']' | '}'
-                                    | ')'
-                                    | '>'
-                                    | '/'
-                                    | '<'
-                                    | ','
-                                    | ';'
-                                    | '.'
-                                    | '-'
-                                    | ':'
+                                ']' | '}' | ')' | '>' | '/' | '<' | ',' | ';' | '.' | '-' | ':'
                             ) || ch.is_ascii_alphanumeric();
                             if !allowed {
                                 ok = false;
                                 break;
                             }
                         }
-                        let looks_like_closer =
-                            matches!(first, Some(')' | ']' | '}' | '<'));
+                        let looks_like_closer = matches!(first, Some(')' | ']' | '}' | '<'));
                         if any && ok && looks_like_closer {
                             end_line += 1;
                         }
@@ -1262,11 +1250,7 @@ impl FoldContainer {
                 }
                 end.saturating_sub(1).max(target_start)
             };
-            regions.push((
-                FoldObject::Selection,
-                header,
-                target_start..=target_end,
-            ));
+            regions.push((FoldObject::Selection, header, target_start..=target_end));
         }
         regions
     }
@@ -1421,6 +1405,18 @@ impl FoldContainer {
             if block_start > block_end {
                 removables.push(i);
                 continue;
+            }
+
+            // Syntax folds must hide at least one line below the header. After
+            // edits the target can collapse onto the header line (single-line
+            // block including only the header itself); drop such degenerate
+            // folds instead of hiding the header.
+            if is_textobject {
+                let header_line = text.char_to_line(fold.start.header);
+                if block_end <= header_line {
+                    removables.push(i);
+                    continue;
+                }
             }
 
             let sfp = &mut self.start_points[i];
@@ -1615,7 +1611,11 @@ impl<'a> FoldAnnotations<'a> {
     }
 
     /// Returns the previous *closed* fold if `idx` equals `get_idx(fold)`.
-    pub fn consume_prev(&self, idx: usize, mut get_idx: impl FnMut(Fold) -> usize) -> Option<Fold<'_>> {
+    pub fn consume_prev(
+        &self,
+        idx: usize,
+        mut get_idx: impl FnMut(Fold) -> usize,
+    ) -> Option<Fold<'_>> {
         let container = self.container()?;
         let mut current_index: isize = self.current_index.get() - 1;
 
@@ -1718,8 +1718,7 @@ fn line_is_fold_bridge(text: RopeSlice, line: usize) -> bool {
     }
     // And still open something afterward (paren / brace / bracket / JSX / arrow).
     let rest = trimmed.trim_start_matches(|c: char| {
-        matches!(c, '}' | ')' | ']' | '>' | ',' | ';' | '.')
-            || c.is_whitespace()
+        matches!(c, '}' | ')' | ']' | '>' | ',' | ';' | '.') || c.is_whitespace()
     });
     rest.starts_with('(')
         || rest.starts_with('{')

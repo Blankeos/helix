@@ -15,14 +15,21 @@ fn fold_text() {
 #[test]
 fn fold_container_from() {
     let mut points = fold_points();
-    // additional points will be removed
-    points.extend(
-        [("rm", 73, 77..=77)]
-            .into_iter()
-            .map(|(object, header_line, target_lines)| {
-                new_fold_points(*TEXT_SAMPLE, object, header_line, target_lines)
-            }),
-    );
+    // Additional Selection points use the truncate/bump heuristic and are
+    // removed when they abut the previous fold. Syntax (TextObject) folds keep
+    // exact target spans per eager/Zed behavior, so use Selection here to keep
+    // covering removal.
+    let header =
+        TEXT_SAMPLE.line_to_char(73) + TEXT_SAMPLE.line(73).first_non_whitespace_char().unwrap();
+    let target = {
+        let s = TEXT_SAMPLE.line_to_char(77)
+            + TEXT_SAMPLE.line(77).first_non_whitespace_char().unwrap();
+        let e =
+            TEXT_SAMPLE.line_to_char(77) + TEXT_SAMPLE.line(77).last_non_whitespace_char().unwrap();
+        s..=e
+    };
+    let rm_point = Fold::new_points(*TEXT_SAMPLE, FoldObject::Selection, header, &target);
+    points.push(rm_point);
 
     let container = FoldContainer::from(*TEXT_SAMPLE, points.clone());
 
@@ -130,13 +137,15 @@ fn fold_container_replace() {
 #[test]
 fn fold_container_remove_by_selection() {
     // line from, line to, removed
+    // Eager syntax folds keep exact spans: fold 5 covers 19..=25 (not bumped
+    // to 20), so a selection touching line 19 also removes fold 5.
     let cases = [
         (0, 0, &[][..]),
         (2, 3, &[][..]),
         (5, 6, &[][..]),
         (6, 7, &[][..]),
         (8, 8, &[2][..]),
-        (17, 19, &[2, 4][..]),
+        (17, 19, &[2, 4, 5][..]),
         (21, 34, &[2, 5, 6, 9, 10, 11][..]),
         (40, 42, &[12][..]),
         (45, 55, &[12, 13, 15][..]),
@@ -167,11 +176,12 @@ fn fold_container_throw_range_out_of_folds() {
     // Cursor inside a closed fold body lands on the header line end (placeholder).
     // Values are line_end_char_index of the innermost closed fold's header.
     let cases = [
-        ((1, 1), Range::new(15, 15)),     // fold0 header 0
-        ((4, 4), Range::new(49, 49)),     // fold1 header 3
-        ((1, 4), Range::new(15, 49)),     // fold0 / fold1
-        // line 19 is before fold5's first non-ws, so innermost closed is fold2
-        ((19, 63), Range::new(82, 826)),  // fold2 header 6 / fold18 header 62
+        ((1, 1), Range::new(15, 15)), // fold0 header 0
+        ((4, 4), Range::new(49, 49)), // fold1 header 3
+        ((1, 4), Range::new(15, 49)), // fold0 / fold1
+        // Eager syntax folds keep exact spans (no bump), so fold 5 covers
+        // 19..=25 and line 19 is innermost in fold 5 (header 14), not fold 2.
+        ((19, 63), Range::new(192, 826)), // fold5 header 14 / fold18 header 62
         ((44, 10), Range::new(592, 116)), // fold13 header 41 / fold3 header 8
         // Range::new(77_start, 45_end) is Backward: from=45→fold13, to=prev(77)=line76→fold20
         ((77, 45), Range::new(988, 592)),
@@ -239,6 +249,8 @@ fn fold_container_fold_containing() {
     let container = &FoldContainer::from(*TEXT_SAMPLE, fold_points());
 
     // line, expected
+    // Eager syntax folds keep exact target spans (no truncate/bump), so fold
+    // 5 covers 19..=25 and line 19 is innermost in 5 (nested in 2), not 2.
     let cases = [
         (0, None),
         (1, Some(0)),
@@ -248,7 +260,7 @@ fn fold_container_fold_containing() {
         (57, None),
         (78, Some(21)),
         (12, Some(2)),
-        (19, Some(2)),
+        (19, Some(5)),
     ];
 
     for (case_idx, (line, expected)) in cases.into_iter().enumerate() {
@@ -447,13 +459,15 @@ fn fold_container_update_by_transaction() {
         ),
         (
             // remove the line ending of the 55i line and 56i-57i lines
+            // Eager syntax folds keep the exact target end line (55); the old
+            // truncate heuristic excluded a trailing line with extra text (54).
             (737, 740, None),
             Box::new(|| {
                 let container = container.borrow();
                 let fold = container.start_points[15].fold(&container);
 
                 assert!(
-                    object_eq(fold, "15") && decrease_eq(0) && fold.end.line == 54,
+                    object_eq(fold, "15") && decrease_eq(0) && fold.end.line == 55,
                     "fold = {fold:#?}"
                 );
             }),
@@ -512,14 +526,26 @@ fn fold_to_level_closes_exact_depth() {
         // root body lines 1..=5
         (0usize, 1..=text.line_to_char(6) - 1),
         // mid body lines 2..=4
-        (text.line_to_char(1), text.line_to_char(2)..=text.line_to_char(5) - 1),
+        (
+            text.line_to_char(1),
+            text.line_to_char(2)..=text.line_to_char(5) - 1,
+        ),
         // inner body line 3
-        (text.line_to_char(2), text.line_to_char(3)..=text.line_to_char(4) - 1),
+        (
+            text.line_to_char(2),
+            text.line_to_char(3)..=text.line_to_char(4) - 1,
+        ),
     ];
     let points: Vec<_> = regions
         .into_iter()
         .map(|(header, target)| {
-            Fold::new_points_closed(slice, FoldObject::TextObject("object"), header, &target, false)
+            Fold::new_points_closed(
+                slice,
+                FoldObject::TextObject("object"),
+                header,
+                &target,
+                false,
+            )
         })
         .collect();
     let mut container = FoldContainer::from(slice, points);
@@ -596,7 +622,6 @@ fn normalize_keeps_syntax_fold_target_lines() {
         paren.end.line
     );
 }
-
 
 #[test]
 fn exactpage_props_then_jsx_visibility() {
@@ -709,8 +734,7 @@ fn exactpage_props_then_jsx_visibility() {
     println!("visible physical lines: {visible_lines:?}");
 
     // Motion from props header L6
-    let cursor = slice.line_to_char(5)
-        + slice.line(5).first_non_whitespace_char().unwrap_or(0);
+    let cursor = slice.line_to_char(5) + slice.line(5).first_non_whitespace_char().unwrap_or(0);
     let mut motion_ann = TextAnnotations::default();
     motion_ann.add_folds(&closed);
     let moved = movement::move_vertically(
